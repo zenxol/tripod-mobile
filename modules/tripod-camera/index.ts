@@ -185,11 +185,31 @@ export type ReplayInfo = {
   exportSeconds: number;
   /** Less footage than requested, capture pauses inside the window, or skipped segments. */
   note?: string;
+} & PhotosSaveFields;
+
+/** Outcome of adding a saved replay to the Photos library. The app always keeps its own copy. */
+export type PhotosSaveFields = {
+  /** True only after Photos confirmed the save (or it had already been added earlier). */
+  savedToPhotos: boolean;
+  /** It was already in Photos from an earlier save; nothing was added again. */
+  alreadyInPhotos?: boolean;
+  photosAssetId?: string;
+  /** Set when savedToPhotos is false: ERR_PHOTOS_DENIED, ERR_PHOTOS_RESTRICTED, ERR_PHOTOS_SAVE_FAILED, ... */
+  photosErrorCode?: string;
+  photosErrorMessage?: string;
 };
+
+export type ReplayPhotosResult = PhotosSaveFields & { fileName: string; uri: string };
+
+/** Save Replay progress after the export: the verified file is being added to Photos. */
+export type ReplayStage = 'savingToPhotos';
+
+type ReplayProgressEvent = { requestId: string; stage: ReplayStage };
 
 type TripodCameraEvents = {
   onRecordingFinished: (event: RecordingFinishedEvent) => void;
   onBufferStatus: (status: BufferStatus) => void;
+  onReplayProgress: (event: ReplayProgressEvent) => void;
 };
 
 declare class TripodCameraNativeModule extends NativeModule<TripodCameraEvents> {
@@ -201,7 +221,8 @@ declare class TripodCameraNativeModule extends NativeModule<TripodCameraEvents> 
   stopBuffer(): Promise<BufferStatus>;
   getBufferStatus(): Promise<BufferStatus>;
   getBufferSegments(): Promise<BufferSegment[]>;
-  saveReplay(seconds: number): Promise<ReplayInfo>;
+  saveReplay(seconds: number, requestId: string): Promise<ReplayInfo>;
+  saveReplayToPhotos(fileName: string): Promise<ReplayPhotosResult>;
 }
 
 // Optional: the module is absent in Expo Go, on web and on Android, where the app
@@ -267,14 +288,43 @@ export async function getBufferSegments(): Promise<BufferSegment[]> {
   return CameraModule.getBufferSegments();
 }
 
+let replayRequestCounter = 0;
+
 /**
  * Saves the previous `seconds` of buffered footage as one MP4, up to the moment of the call,
- * while the camera keeps recording. Calls queue and export one at a time. Rejects with
- * ERR_BUFFER_NOT_STARTED, ERR_NO_FOOTAGE, ERR_EXPORT_FAILED, ERR_VERIFY_FAILED, ...
+ * while the camera keeps recording, then adds it to Photos. Calls queue and run one at a time.
+ * `onStage('savingToPhotos')` fires once the export is verified.
+ *
+ * Rejects only if the export fails (ERR_BUFFER_NOT_STARTED, ERR_NO_FOOTAGE, ERR_EXPORT_FAILED,
+ * ...). A Photos failure resolves with `savedToPhotos: false` and `photosErrorMessage`, because the
+ * replay is still saved in the app; retry with saveReplayToPhotos(fileName).
  */
-export async function saveReplay(seconds: ReplayDuration): Promise<ReplayInfo> {
+export async function saveReplay(
+  seconds: ReplayDuration,
+  onStage?: (stage: ReplayStage) => void,
+): Promise<ReplayInfo> {
   if (!CameraModule) throw unavailable();
-  return CameraModule.saveReplay(seconds);
+  replayRequestCounter += 1;
+  const requestId = `replay-${Date.now()}-${replayRequestCounter}`;
+  const subscription = onStage
+    ? CameraModule.addListener('onReplayProgress', (event) => {
+        if (event.requestId === requestId) onStage(event.stage);
+      })
+    : null;
+  try {
+    return await CameraModule.saveReplay(seconds, requestId);
+  } finally {
+    subscription?.remove();
+  }
+}
+
+/**
+ * Adds an already saved replay to Photos (retry after denied permission or a failed save).
+ * Never adds the same replay twice. Rejects with ERR_PHOTOS_DENIED, ERR_PHOTOS_SAVE_FAILED, ...
+ */
+export async function saveReplayToPhotos(fileName: string): Promise<ReplayPhotosResult> {
+  if (!CameraModule) throw unavailable();
+  return CameraModule.saveReplayToPhotos(fileName);
 }
 
 /** Buffer diagnostics on every state change and every finished segment (about every 5 s). */

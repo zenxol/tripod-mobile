@@ -510,6 +510,158 @@ test("repeated save requests export one at a time, in press order") {
   check(again.wait(timeout: .now() + 5) == .success, "queue stalled after draining")
 }
 
+// MARK: - Save to Photos
+
+/// A replays folder containing one saved replay, plus a ledger file location.
+func photosFixture() -> (root: URL, replays: URL, replay: URL, ledgerURL: URL) {
+  let root = scratchDirectory()
+  let replays = root.appendingPathComponent("Documents/Replays", isDirectory: true)
+  try? FileManager.default.createDirectory(at: replays, withIntermediateDirectories: true)
+  let replay = replays.appendingPathComponent("replay_20270101_120000_abcdef.mp4")
+  try? Data(repeating: 7, count: 2048).write(to: replay)
+  return (root, replays, replay, root.appendingPathComponent("Support/photos-saved.json"))
+}
+
+func savePhotos(
+  _ file: URL, _ replays: URL, _ ledger: PhotosSaveLedger,
+  authorization: PhotosAuthorization = .authorized,
+  addCalls: Box<Int>, authorizeCalls: Box<Int> = Box(0), failAdd: Bool = false
+) -> Result<PhotosSaveOutcome, ReplayError> {
+  runBlocking {
+    await PhotosSaveCoordinator.save(
+      fileURL: file, replaysDirectory: replays, ledger: ledger,
+      authorize: {
+        authorizeCalls.value += 1
+        return authorization
+      },
+      addVideo: { _ in
+        addCalls.value += 1
+        if failAdd { throw ReplayError(code: "X", message: "disk full") }
+        return "ASSET-\(addCalls.value)"
+      })
+  }
+}
+
+func errorCode<T>(_ result: Result<T, ReplayError>) -> String? {
+  if case .failure(let error) = result { return error.code }
+  return nil
+}
+
+test("only finished replays in the Replays folder can go to Photos (never buffer segments)") {
+  let replays = URL(fileURLWithPath: "/app/Documents/Replays")
+  check(PhotosSaveCoordinator.isEligible(replays.appendingPathComponent("replay_20270101_120000_abcdef.mp4"), replaysDirectory: replays),
+        "a saved replay was not eligible")
+  let notEligible = [
+    URL(fileURLWithPath: "/app/tmp/rolling-buffer/segment_000001.mov"),
+    URL(fileURLWithPath: "/app/tmp/rolling-buffer/writing_000002.mov"),
+    URL(fileURLWithPath: "/app/tmp/replay-export/replay_20270101_120000_abcdef.mp4"),
+    replays.appendingPathComponent("segment_000001.mov"),
+    replays.appendingPathComponent("notes.mp4"),
+  ]
+  for url in notEligible {
+    check(!PhotosSaveCoordinator.isEligible(url, replaysDirectory: replays), "\(url.path) was eligible")
+  }
+
+  let fixture = photosFixture()
+  let segmentDir = fixture.root.appendingPathComponent("tmp/rolling-buffer", isDirectory: true)
+  try? FileManager.default.createDirectory(at: segmentDir, withIntermediateDirectories: true)
+  let segmentFile = segmentDir.appendingPathComponent("segment_000001.mov")
+  try? Data([1]).write(to: segmentFile)
+  let adds = Box(0)
+  let result = savePhotos(segmentFile, fixture.replays, PhotosSaveLedger(url: fixture.ledgerURL), addCalls: adds)
+  check(errorCode(result) == "ERR_PHOTOS_NOT_A_REPLAY", "segment result \(result)")
+  check(adds.value == 0, "a buffer segment was sent to Photos")
+  try? FileManager.default.removeItem(at: fixture.root)
+}
+
+test("denied Photos permission: useful error, nothing added, replay kept") {
+  let fixture = photosFixture()
+  let ledger = PhotosSaveLedger(url: fixture.ledgerURL)
+  let adds = Box(0)
+  let result = savePhotos(fixture.replay, fixture.replays, ledger, authorization: .denied, addCalls: adds)
+  if case .failure(let error) = result {
+    check(error.code == "ERR_PHOTOS_DENIED", "code \(error.code)")
+    check(error.message.contains("Settings") && error.message.contains("Files"), "message not useful: \(error.message)")
+  } else {
+    check(false, "denied permission reported success")
+  }
+  check(adds.value == 0, "added to Photos without permission")
+  check(FileManager.default.fileExists(atPath: fixture.replay.path), "replay deleted after a denied save")
+  check(ledger.entry(for: fixture.replay.lastPathComponent) == nil, "denied save recorded as saved")
+  let restricted = savePhotos(fixture.replay, fixture.replays, ledger, authorization: .restricted, addCalls: adds)
+  check(errorCode(restricted) == "ERR_PHOTOS_RESTRICTED", "restricted result \(restricted)")
+  try? FileManager.default.removeItem(at: fixture.root)
+}
+
+test("a replay is added to Photos once; retries don't duplicate it, even after relaunch") {
+  let fixture = photosFixture()
+  let adds = Box(0)
+  let ledger = PhotosSaveLedger(url: fixture.ledgerURL)
+  let first = savePhotos(fixture.replay, fixture.replays, ledger, addCalls: adds)
+  check(first == .success(PhotosSaveOutcome(localIdentifier: "ASSET-1", alreadySaved: false)), "first \(first)")
+  let second = savePhotos(fixture.replay, fixture.replays, ledger, addCalls: adds)
+  check(second == .success(PhotosSaveOutcome(localIdentifier: "ASSET-1", alreadySaved: true)), "second \(second)")
+  // A new ledger instance reads the record from disk (the app was relaunched).
+  let relaunched = savePhotos(fixture.replay, fixture.replays, PhotosSaveLedger(url: fixture.ledgerURL), addCalls: adds)
+  if case .success(let outcome) = relaunched {
+    check(outcome.alreadySaved, "not recognised as already saved after relaunch")
+  } else {
+    check(false, "relaunch result \(relaunched)")
+  }
+  check(adds.value == 1, "added to Photos \(adds.value) times")
+  check(FileManager.default.fileExists(atPath: fixture.replay.path), "app copy removed after a successful save")
+  try? FileManager.default.removeItem(at: fixture.root)
+}
+
+test("a failed Photos save keeps the replay and can be retried") {
+  let fixture = photosFixture()
+  let adds = Box(0)
+  let ledger = PhotosSaveLedger(url: fixture.ledgerURL)
+  let failed = savePhotos(fixture.replay, fixture.replays, ledger, addCalls: adds, failAdd: true)
+  if case .failure(let error) = failed {
+    check(error.code == "ERR_PHOTOS_SAVE_FAILED" && error.message.contains("disk full"), "error \(error)")
+  } else {
+    check(false, "failed add reported success")
+  }
+  check(FileManager.default.fileExists(atPath: fixture.replay.path), "replay deleted after a failed Photos save")
+  check(ledger.entry(for: fixture.replay.lastPathComponent) == nil, "failed save recorded as saved")
+  let retried = savePhotos(fixture.replay, fixture.replays, ledger, addCalls: adds)
+  if case .success(let outcome) = retried {
+    check(!outcome.alreadySaved, "retry treated as duplicate")
+  } else {
+    check(false, "retry result \(retried)")
+  }
+  check(adds.value == 2, "add attempts \(adds.value)")
+  check(ledger.entry(for: fixture.replay.lastPathComponent) != nil, "successful retry not recorded")
+  try? FileManager.default.removeItem(at: fixture.root)
+}
+
+test("a second save of the same replay while one is running is refused") {
+  let fixture = photosFixture()
+  let ledger = PhotosSaveLedger(url: fixture.ledgerURL)
+  let name = fixture.replay.lastPathComponent
+  check(ledger.begin(name), "could not claim the file")
+  let adds = Box(0)
+  let concurrent = savePhotos(fixture.replay, fixture.replays, ledger, addCalls: adds)
+  check(errorCode(concurrent) == "ERR_PHOTOS_IN_PROGRESS", "concurrent result \(concurrent)")
+  check(adds.value == 0, "added twice concurrently")
+  ledger.end(name)
+  check(ledger.begin(name), "claim not released")
+  ledger.end(name)
+  try? FileManager.default.removeItem(at: fixture.root)
+}
+
+test("a missing replay file is reported without asking for permission") {
+  let fixture = photosFixture()
+  try? FileManager.default.removeItem(at: fixture.replay)
+  let adds = Box(0)
+  let asks = Box(0)
+  let result = savePhotos(fixture.replay, fixture.replays, PhotosSaveLedger(url: fixture.ledgerURL), addCalls: adds, authorizeCalls: asks)
+  check(errorCode(result) == "ERR_REPLAY_MISSING", "result \(result)")
+  check(adds.value == 0 && asks.value == 0, "adds \(adds.value) permission prompts \(asks.value)")
+  try? FileManager.default.removeItem(at: fixture.root)
+}
+
 print("\(checks - failures)/\(checks) checks passed")
 if failures > 0 {
   exit(1)

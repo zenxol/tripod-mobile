@@ -12,6 +12,7 @@
       "bundleIdentifier": "com.zenxol.tripod",
       "infoPlist": {
         "NSCameraUsageDescription": "Tripod uses the camera to show and record the court for instant replays.",
+        "NSPhotoLibraryAddUsageDescription": "Tripod adds the instant replays you save to your Photos library.",
         "UIFileSharingEnabled": true,
         "LSSupportsOpeningDocumentsInPlace": true
       }

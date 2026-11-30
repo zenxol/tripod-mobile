@@ -10,6 +10,7 @@ on:
     paths:
       - 'modules/tripod-camera/ios/SegmentStore.swift'
       - 'modules/tripod-camera/ios/ReplayPlanning.swift'
+      - 'modules/tripod-camera/ios/PhotosSaving.swift'
       - 'modules/tripod-camera/tests/**'
       - '.github/workflows/buffer-logic-tests.yml'
 
@@ -28,6 +29,7 @@ jobs:
           swiftc -swift-version 5 \
             modules/tripod-camera/ios/SegmentStore.swift \
             modules/tripod-camera/ios/ReplayPlanning.swift \
+            modules/tripod-camera/ios/PhotosSaving.swift \
             modules/tripod-camera/tests/SegmentStoreTests/main.swift \
             -o /tmp/segment-store-tests
           /tmp/segment-store-tests

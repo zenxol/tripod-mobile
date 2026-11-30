@@ -11,6 +11,7 @@ import {
   type RecordingFinishedEvent,
   type ReplayDuration,
   type ReplayInfo,
+  type ReplayPhotosResult,
   TripodCameraView,
   addBufferStatusListener,
   addRecordingFinishedListener,
@@ -18,6 +19,7 @@ import {
   isCameraModuleAvailable,
   requestCameraPermissionAsync,
   saveReplay,
+  saveReplayToPhotos,
   startBuffer,
   startRecording,
   stopBuffer,
@@ -27,7 +29,9 @@ import {
 type Mode = 'home' | 'denied' | 'camera';
 type RecordingPhase = 'idle' | 'starting' | 'recording' | 'stopping';
 type BufferRequest = 'none' | 'starting' | 'stopping';
-type Banner = { kind: 'success' | 'error' | 'info'; text: string };
+/** What tapping a banner does besides dismissing it (Photos errors only). */
+type BannerAction = { kind: 'retryPhotos' | 'openSettings'; fileName: string };
+type Banner = { kind: 'success' | 'error' | 'info'; text: string; action?: BannerAction };
 
 /** Ignore a second Save Replay tap this soon after the first (accidental double tap). */
 const SAVE_REPLAY_DEBOUNCE_MS = 500;
@@ -192,15 +196,44 @@ export default function App() {
     const seconds = replayDuration;
     // Each press is its own save: native code fixes the endpoint immediately and queues the export.
     setSavingCount((count) => count + 1);
-    setBanner({ kind: 'info', text: `Saving the last ${seconds} s…` });
+    setBanner({ kind: 'info', text: `Exporting replay (last ${seconds} s)…` });
     try {
-      const info = await saveReplay(seconds);
-      console.log(`[replay] saved ${info.fileName}: ${info.durationSeconds.toFixed(2)} s in ${info.exportSeconds} s`);
+      const info = await saveReplay(seconds, () => setBanner({ kind: 'info', text: 'Saving to Photos…' }));
+      console.log(
+        `[replay] ${info.fileName}: ${info.durationSeconds.toFixed(2)} s, export ${info.exportSeconds} s, ` +
+          `photos ${info.savedToPhotos ? 'ok' : info.photosErrorCode}`,
+      );
       setBanner(describeReplaySaved(info));
     } catch (e) {
       setBanner({ kind: 'error', text: `Replay not saved: ${errorMessage(e)}` });
     } finally {
       setSavingCount((count) => count - 1);
+    }
+  };
+
+  /** Retries only the Photos step for a replay that is already saved in the app. */
+  const onRetryPhotos = async (fileName: string) => {
+    setBanner({ kind: 'info', text: 'Saving to Photos…' });
+    try {
+      setBanner(describePhotosResult(await saveReplayToPhotos(fileName)));
+    } catch (e) {
+      setBanner(photosErrorBanner(fileName, errorCode(e), errorMessage(e)));
+    }
+  };
+
+  const onBannerPress = (pressed: Banner) => {
+    const action = pressed.action;
+    if (!action) {
+      setBanner(null);
+    } else if (action.kind === 'retryPhotos') {
+      void onRetryPhotos(action.fileName);
+    } else {
+      void Linking.openSettings();
+      setBanner({
+        kind: 'info',
+        text: 'After allowing Photos access, tap here to add the replay to Photos.',
+        action: { kind: 'retryPhotos', fileName: action.fileName },
+      });
     }
   };
 
@@ -265,7 +298,7 @@ export default function App() {
           {showBufferPanel && bufferStatus && <BufferPanel status={bufferStatus} />}
         </View>
         <View style={styles.cameraBottomBar}>
-          {banner && <BannerView banner={banner} onDismiss={() => setBanner(null)} />}
+          {banner && <BannerView banner={banner} onPress={() => onBannerPress(banner)} />}
           <View style={styles.durationRow} accessibilityRole="radiogroup">
             {REPLAY_DURATIONS.map((seconds) => (
               <Pressable
@@ -402,7 +435,7 @@ export default function App() {
       {/* A recording finished by Stop Camera reports here. */}
       {banner && (
         <View style={styles.homeBanner}>
-          <BannerView banner={banner} onDismiss={() => setBanner(null)} />
+          <BannerView banner={banner} onPress={() => onBannerPress(banner)} />
         </View>
       )}
       <StatusBar style="auto" />
@@ -410,12 +443,18 @@ export default function App() {
   );
 }
 
-function BannerView({ banner, onDismiss }: { banner: Banner; onDismiss: () => void }) {
+function BannerView({ banner, onPress }: { banner: Banner; onPress: () => void }) {
+  const hint =
+    banner.action?.kind === 'retryPhotos'
+      ? 'Tries adding the replay to Photos again'
+      : banner.action?.kind === 'openSettings'
+        ? 'Opens Settings'
+        : 'Dismisses the message';
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityHint="Dismisses the message"
-      onPress={onDismiss}
+      accessibilityHint={hint}
+      onPress={onPress}
       style={[
         styles.banner,
         banner.kind === 'error' ? styles.bannerError : banner.kind === 'info' ? styles.bannerInfo : styles.bannerSuccess,
@@ -481,9 +520,30 @@ function describeReplaySaved(info: ReplayInfo): Banner {
     formatMB(info.sizeBytes),
     `export ${info.exportSeconds.toFixed(1)} s`,
   ].join(' · ');
+  const note = info.note ? `\n${info.note}` : '';
+  if (!info.savedToPhotos) {
+    // The replay itself is fine (kept in Files); only the Photos step failed.
+    const failure = photosErrorBanner(info.fileName, info.photosErrorCode, info.photosErrorMessage ?? 'unknown error');
+    return { ...failure, text: `${failure.text}\n${details}${note}` };
+  }
+  const already = info.alreadyInPhotos ? ' (it was already there)' : '';
+  return { kind: 'success', text: `Saved to Photos${already}\n${details}${note}` };
+}
+
+function describePhotosResult(result: ReplayPhotosResult): Banner {
+  if (!result.savedToPhotos) {
+    return photosErrorBanner(result.fileName, result.photosErrorCode, result.photosErrorMessage ?? 'unknown error');
+  }
+  const already = result.alreadyInPhotos ? ' (it was already there, nothing duplicated)' : '';
+  return { kind: 'success', text: `Saved to Photos${already}\n${result.fileName}` };
+}
+
+function photosErrorBanner(fileName: string, code: string | undefined, message: string): Banner {
+  const denied = code === 'ERR_PHOTOS_DENIED';
   return {
-    kind: 'success',
-    text: `Saved ${info.fileName}\n${details}${info.note ? `\n${info.note}` : ''}`,
+    kind: 'error',
+    text: `Not saved to Photos: ${message}\n${denied ? 'Tap to open Settings.' : 'Tap to retry.'}`,
+    action: { kind: denied ? 'openSettings' : 'retryPhotos', fileName },
   };
 }
 
@@ -529,6 +589,11 @@ function formatElapsed(ms: number): string {
 
 function formatDuration(seconds: number): string {
   return seconds < 60 ? `${seconds.toFixed(1)} s` : formatElapsed(seconds * 1000);
+}
+
+/** Native rejections carry the code (e.g. ERR_PHOTOS_DENIED) on the error object. */
+function errorCode(e: unknown): string | undefined {
+  return typeof e === 'object' && e != null && 'code' in e && typeof e.code === 'string' ? e.code : undefined;
 }
 
 function errorMessage(e: unknown): string {

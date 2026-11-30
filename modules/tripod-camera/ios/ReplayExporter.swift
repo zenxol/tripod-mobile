@@ -16,6 +16,9 @@ import os
     pieces, exported with the passthrough preset (no re-encoding), to
     `tmp/replay-export/<name>.mp4`, verified, then moved to `Documents/Replays/<name>.mp4`
     (`ReplaySaveRunner`). The protection is released afterwards in every case.
+ 5. The verified replay is added to the Photos library (add-only access) as a copy; the app keeps
+    its own file whatever happens. A ledger of added replays prevents duplicates on retry
+    (`PhotosSaveCoordinator`). A failed Photos step is reported; `saveToPhotos` retries it.
  */
 final class ReplaySaver: @unchecked Sendable {
   static let shared = ReplaySaver(buffer: CameraSessionController.shared.buffer)
@@ -31,19 +34,33 @@ final class ReplaySaver: @unchecked Sendable {
     FileManager.default.temporaryDirectory.appendingPathComponent("replay-export", isDirectory: true)
   }
 
+  /// Which replays were already added to Photos (app-private, not visible in the Files app).
+  static var photosLedgerURL: URL {
+    FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+      .appendingPathComponent("Tripod", isDirectory: true)
+      .appendingPathComponent("photos-saved.json")
+  }
+
   private static let log = Logger(subsystem: "com.zenxol.tripod", category: "replay")
   private static let isoFormatter = ISO8601DateFormatter()
 
   private let buffer: RollingBufferRecorder
   private let jobs = SerialJobQueue()
+  private let photosLedger = PhotosSaveLedger(url: ReplaySaver.photosLedgerURL)
 
   init(buffer: RollingBufferRecorder) {
     self.buffer = buffer
   }
 
-  /// Saves the previous `seconds` of footage. Completes (on a background thread) with the
-  /// saved clip's metadata, or a ReplayError.
-  func save(seconds: Double, completion: @escaping (Result<[String: Any], ReplayError>) -> Void) {
+  /// Saves the previous `seconds` of footage to Documents/Replays, then adds it to Photos.
+  /// `progress("savingToPhotos")` is reported once the export is verified. Completes (on a
+  /// background thread) with the clip's metadata plus the Photos outcome (`savedToPhotos`,
+  /// `photosErrorCode`, `photosErrorMessage`), or a ReplayError if the export itself failed.
+  func save(
+    seconds: Double,
+    progress: @escaping (String) -> Void,
+    completion: @escaping (Result<[String: Any], ReplayError>) -> Void
+  ) {
     // The endpoint first, before any queue hop.
     let endpoint = buffer.captureNow()
     let pressedAt = Date()
@@ -68,9 +85,67 @@ final class ReplaySaver: @unchecked Sendable {
         let ahead = jobs.pendingCount
         Self.log.info("Replay \(Int(seconds)) s requested: \(plan.duration) s available in \(plan.pieces.count) segment piece(s), \(ahead) export(s) ahead")
         jobs.enqueue { [self] in
-          completion(await export(reservation, pressedAt: pressedAt))
+          let exported = await export(reservation, pressedAt: pressedAt)
+          guard case .success(var info) = exported, let fileName = info["fileName"] as? String else {
+            completion(exported)
+            return
+          }
+          // Only a verified replay in Documents/Replays reaches this point.
+          progress("savingToPhotos")
+          let photos = await addToPhotos(fileName: fileName)
+          info.merge(Self.photosFields(photos)) { _, new in new }
+          completion(.success(info))
         }
       }
+    }
+  }
+
+  /// Adds an already saved replay to Photos (retry after a failed or denied Photos step).
+  /// Never adds the same replay twice. Completes with { fileName, uri, savedToPhotos, alreadyInPhotos }.
+  func saveToPhotos(fileName: String, completion: @escaping (Result<[String: Any], ReplayError>) -> Void) {
+    guard !fileName.contains("/"), !fileName.hasPrefix(".") else {
+      return completion(.failure(ReplayError(code: "ERR_PHOTOS_NOT_A_REPLAY", message: "Only saved replays can be added to Photos.")))
+    }
+    jobs.enqueue { [self] in
+      switch await addToPhotos(fileName: fileName) {
+      case .failure(let error):
+        completion(.failure(error))
+      case .success(let outcome):
+        var info = Self.photosFields(.success(outcome))
+        info["fileName"] = fileName
+        info["uri"] = Self.replaysDirectory.appendingPathComponent(fileName).absoluteString
+        completion(.success(info))
+      }
+    }
+  }
+
+  private func addToPhotos(fileName: String) async -> Result<PhotosSaveOutcome, ReplayError> {
+    let fileURL = Self.replaysDirectory.appendingPathComponent(fileName)
+    let result = await PhotosSaveCoordinator.save(
+      fileURL: fileURL,
+      replaysDirectory: Self.replaysDirectory,
+      ledger: photosLedger,
+      authorize: { await PhotosLibrarySaver.authorization() },
+      addVideo: { try await PhotosLibrarySaver.addVideo($0) })
+    switch result {
+    case .success(let outcome):
+      Self.log.info("\(fileName, privacy: .public) \(outcome.alreadySaved ? "was already in" : "added to", privacy: .public) Photos")
+    case .failure(let error):
+      Self.log.error("\(fileName, privacy: .public) not added to Photos: \(error.code, privacy: .public) \(error.message, privacy: .public)")
+    }
+    return result
+  }
+
+  private static func photosFields(_ result: Result<PhotosSaveOutcome, ReplayError>) -> [String: Any] {
+    switch result {
+    case .success(let outcome):
+      var fields: [String: Any] = ["savedToPhotos": true, "alreadyInPhotos": outcome.alreadySaved]
+      if let identifier = outcome.localIdentifier {
+        fields["photosAssetId"] = identifier
+      }
+      return fields
+    case .failure(let error):
+      return ["savedToPhotos": false, "photosErrorCode": error.code, "photosErrorMessage": error.message]
     }
   }
 

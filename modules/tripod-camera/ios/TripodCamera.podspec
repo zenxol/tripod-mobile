@@ -14,7 +14,8 @@ Pod::Spec.new do |s|
   s.static_framework = true
 
   s.dependency 'ExpoModulesCore'
-  s.frameworks = 'AVFoundation'
+  # Photos: add-only saving of finished replays (no entitlement needed).
+  s.frameworks = 'AVFoundation', 'Photos'
 
   s.source_files = '**/*.{h,m,swift}'
   s.pod_target_xcconfig = {

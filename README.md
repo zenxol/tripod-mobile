@@ -1,6 +1,6 @@
 # Tripod Mobile
 
-iPhone version of Tripod (pickleball instant replay). **Current state: home screen, live rear-camera preview, plain Start/Stop video recording, a Start/Stop Buffer control for the rolling replay buffer, and Save Replay (the previous 10–120 s as an MP4)** (native Swift/AVFoundation module in `modules/tripod-camera`). There's no replay viewer, replay library or Photos export yet.
+iPhone version of Tripod (pickleball instant replay). **Current state: home screen, live rear-camera preview, plain Start/Stop video recording, a Start/Stop Buffer control for the rolling replay buffer, and Save Replay (the previous 10–120 s as an MP4, also added to the Photos library)** (native Swift/AVFoundation module in `modules/tripod-camera`). There's no replay viewer or replay library yet.
 
 | | |
 |---|---|
@@ -76,7 +76,9 @@ A local Expo module (Expo Modules API, Swift). Expo autolinking picks up every f
 | `ios/RollingBufferRecorder.swift` | Rolling replay buffer: `AVCaptureVideoDataOutput` frames → `AVAssetWriter` 5 s segments, files, diagnostics |
 | `ios/SegmentStore.swift` | Pure buffer bookkeeping: ordering, continuity checks, retention, protection leases (unit-tested in `tests/`) |
 | `ios/ReplayPlanning.swift` | Pure Save Replay logic: replay window selection, file names, export/verify/cleanup sequence, one-at-a-time job queue (unit-tested) |
-| `ios/ReplayExporter.swift` | Save Replay with AVFoundation: composition of the trimmed segments, passthrough MP4 export, `Documents/Replays` |
+| `ios/ReplayExporter.swift` | Save Replay with AVFoundation: composition of the trimmed segments, passthrough MP4 export, `Documents/Replays`, then Photos |
+| `ios/PhotosSaving.swift` | Pure Photos logic: which files may go to Photos, permission outcomes, the no-duplicates ledger (unit-tested) |
+| `ios/PhotosLibrarySaver.swift` | PhotoKit: add-only permission and adding a replay video to the library |
 | `index.ts` | TypeScript wrapper. Uses `requireOptionalNativeModule`, so Expo Go and web show a message instead of crashing |
 
 Camera frames go directly from the session to the preview layer and the movie file; nothing crosses the JavaScript bridge. The camera permission text is `ios.infoPlist.NSCameraUsageDescription` in `app.json`.
@@ -102,6 +104,13 @@ Camera frames go directly from the session to the preview layer and the movie fi
 - **Export:** an `AVMutableComposition` of the trimmed pieces, back to back, exported with the passthrough preset (no re-encoding, no extra encoder) to `tmp/replay-export/`. The file is opened to verify it, then moved to `Documents/Replays/replay_YYYYMMDD_HHMMSS_<6 hex>.mp4`, which the Files app shows under **On My iPhone → Tripod → Replays**. Failed or unverifiable exports are deleted, the lease is always released, and leftovers are deleted on launch. Exports run one at a time in press order, and each press keeps its own endpoint.
 - **Timing:** trims use the segments' presentation timestamps, so the window is accurate to about one frame (17 ms at 60 fps). Passthrough can only start a file on a keyframe, so the exported file may also store up to about 1 s of earlier frames (keyframes every second). An edit list hides them; Apple players start exactly at the trim point, but players that ignore edit lists may show that extra lead-in. Segment boundaries always start on a keyframe. Capture pauses inside the window are joined back to back and reported in `note`.
 - **Result:** `{ uri, fileName, durationSeconds, requestedSeconds, plannedSeconds, sizeBytes, width, height, codec, pressedAt, startedAt, endedAt, segmentCount, exportSeconds, note? }`.
+
+**Saving replays to Photos (Task 5B):**
+- **When:** after a replay is exported, verified and moved into `Documents/Replays`, it is added to the Photos library. The UI shows *Exporting replay…* → *Saving to Photos…* (`onReplayProgress`) → *Saved to Photos*, only once PhotoKit confirms.
+- **Permission:** add-only (`PHPhotoLibrary.requestAuthorization(for: .addOnly)`; `NSPhotoLibraryAddUsageDescription` in `app.json`). Tripod can add videos but can't see the library. No entitlement or paid account is needed. iOS asks the first time a replay is saved.
+- **What goes to Photos:** only `replay_*.mp4` files directly in `Documents/Replays`. Buffer segments and partial exports are rejected by `PhotosSaveCoordinator.isEligible`. Photos gets a copy; the app keeps its own file whatever happens.
+- **No duplicates:** add-only access can't look into the library, so `Library/Application Support/Tripod/photos-saved.json` records each replay added. A retry of a recorded replay adds nothing, and a second save of the same file while one is running is refused.
+- **Failures:** if permission is denied or restricted, or Photos rejects the file, the replay stays in Files. The result has `savedToPhotos: false` plus `photosErrorCode`/`photosErrorMessage`, and the error banner is tappable to retry (or to open Settings when denied) via `saveReplayToPhotos(fileName)`.
 
 **Recording (Task 3B milestone, used while the buffer is off):**
 - **Format:** picked from the camera's actual formats. It tries 1080p60, then 1080p30, then 720p60, then 720p30, then the default `.high` preset. Only 8-bit SDR formats are used; it prefers non-binned formats and the widest field of view. The frame rate is locked (min = max), and drops to 30 fps while the phone reports serious thermal pressure.
