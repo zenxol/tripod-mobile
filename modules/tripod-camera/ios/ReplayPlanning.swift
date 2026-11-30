@@ -84,11 +84,12 @@ enum ReplayPlanner {
 }
 
 enum ReplayFileNaming {
-  /// `replay_YYYYMMDD_HHMMSS_<6 hex>.<ext>` from the press time, retrying the random suffix until
+  /// `<prefix>_YYYYMMDD_HHMMSS_<6 hex>.<ext>` from the press time, retrying the random suffix until
   /// `isTaken` says the name is free. Nil only if 50 attempts all collide.
   static func makeFileName(
     date: Date,
     fileExtension: String,
+    prefix: String = "replay",
     isTaken: (String) -> Bool,
     randomSuffix: () -> Int = { Int.random(in: 0..<0x100_0000) }
   ) -> String? {
@@ -99,7 +100,7 @@ enum ReplayFileNaming {
     for _ in 0..<50 {
       let hex = String(randomSuffix() & 0xFF_FFFF, radix: 16)
       let suffix = String(repeating: "0", count: max(0, 6 - hex.count)) + hex
-      let name = "replay_\(stamp)_\(suffix).\(fileExtension)"
+      let name = "\(prefix)_\(stamp)_\(suffix).\(fileExtension)"
       if !isTaken(name) {
         return name
       }

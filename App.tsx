@@ -7,6 +7,7 @@ import {
   type CameraStateChangeEvent,
   type CaptureSettings,
   DEFAULT_REPLAY_DURATION,
+  type InstantReplayClip,
   REPLAY_DURATIONS,
   type RecordingFinishedEvent,
   type ReplayDuration,
@@ -15,8 +16,10 @@ import {
   TripodCameraView,
   addBufferStatusListener,
   addRecordingFinishedListener,
+  discardInstantReplay,
   getCameraPermissionStatusAsync,
   isCameraModuleAvailable,
+  prepareInstantReplay,
   requestCameraPermissionAsync,
   saveReplay,
   saveReplayToPhotos,
@@ -25,6 +28,8 @@ import {
   stopBuffer,
   stopRecording,
 } from './modules/tripod-camera';
+import { InstantReplayViewer } from './components/InstantReplayViewer';
+import { ReplayLibraryScreen } from './components/ReplayLibraryScreen';
 
 type Mode = 'home' | 'denied' | 'camera';
 type RecordingPhase = 'idle' | 'starting' | 'recording' | 'stopping';
@@ -61,6 +66,15 @@ export default function App() {
   const [replayDuration, setReplayDuration] = useState<ReplayDuration>(DEFAULT_REPLAY_DURATION);
   const [savingCount, setSavingCount] = useState(0);
   const lastSavePress = useRef(0);
+  const [instantClip, setInstantClip] = useState<InstantReplayClip | null>(null);
+  const [preparingInstant, setPreparingInstant] = useState(false);
+  const preparingInstantRef = useRef(false);
+  const cameraOpenRef = useRef(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+
+  useEffect(() => {
+    cameraOpenRef.current = mode === 'camera';
+  }, [mode]);
 
   // Every recording ending (requested or not) arrives here: the single source of truth for UI state.
   useEffect(() => {
@@ -251,7 +265,39 @@ export default function App() {
     }
   };
 
+  const onInstantReplay = async () => {
+    if (preparingInstantRef.current || instantClip) return;
+    preparingInstantRef.current = true;
+    setPreparingInstant(true);
+    const seconds = replayDuration;
+    setBanner({ kind: 'info', text: `Preparing instant replay (last ${seconds} s)…` });
+    try {
+      // Native code fixes the endpoint at this call and exports a fixed snapshot.
+      const clip = await prepareInstantReplay(seconds);
+      if (!cameraOpenRef.current) {
+        // The camera screen was closed while preparing; nobody will watch it.
+        void discardInstantReplay(clip.fileName);
+        return;
+      }
+      setBanner(null);
+      setInstantClip(clip);
+    } catch (e) {
+      setBanner({ kind: 'error', text: `Instant replay unavailable: ${errorMessage(e)}` });
+    } finally {
+      preparingInstantRef.current = false;
+      setPreparingInstant(false);
+    }
+  };
+
+  /** Return to Live: hide the viewer (the camera view underneath never stopped) and drop the clip. */
+  const onCloseInstantReplay = () => {
+    const clip = instantClip;
+    setInstantClip(null);
+    if (clip) void discardInstantReplay(clip.fileName);
+  };
+
   const onStopCamera = () => {
+    onCloseInstantReplay();
     // Unmounting the camera view releases the camera; native code finishes and saves
     // any recording first, and the result still arrives through onRecordingFinished.
     setMode('home');
@@ -314,20 +360,36 @@ export default function App() {
               </Pressable>
             ))}
           </View>
-          <Pressable
-            accessibilityRole="button"
-            disabled={!canSaveReplay}
-            onPress={onSaveReplay}
-            style={({ pressed }) => [
-              styles.button,
-              styles.replayButton,
-              (pressed || !canSaveReplay) && styles.buttonDisabled,
-            ]}
-          >
-            <Text style={styles.buttonText}>
-              {savingCount > 0 ? `Save Replay (${savingCount} saving…)` : `Save Last ${replayDuration}s`}
-            </Text>
-          </Pressable>
+          <View style={styles.replayRow}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={!canSaveReplay}
+              onPress={onSaveReplay}
+              style={({ pressed }) => [
+                styles.button,
+                styles.replayButton,
+                styles.replayRowButton,
+                (pressed || !canSaveReplay) && styles.buttonDisabled,
+              ]}
+            >
+              <Text style={styles.buttonText}>
+                {savingCount > 0 ? `Saving (${savingCount})…` : `Save Last ${replayDuration}s`}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={!canSaveReplay || preparingInstant}
+              onPress={onInstantReplay}
+              style={({ pressed }) => [
+                styles.button,
+                styles.instantButton,
+                styles.replayRowButton,
+                (pressed || !canSaveReplay || preparingInstant) && styles.buttonDisabled,
+              ]}
+            >
+              <Text style={styles.buttonText}>{preparingInstant ? 'Preparing…' : 'Instant Replay'}</Text>
+            </Pressable>
+          </View>
           {bufferActive ? (
             <Pressable
               accessibilityRole="button"
@@ -388,10 +450,21 @@ export default function App() {
               <Text style={styles.buttonText}>{phase === 'starting' ? 'Starting…' : 'Start Recording'}</Text>
             </Pressable>
           )}
-          <Pressable accessibilityRole="button" onPress={onStopCamera} style={styles.closeCameraButton}>
-            <Text style={styles.closeCameraText}>Stop Camera</Text>
-          </Pressable>
+          <View style={styles.cameraLinks}>
+            <Pressable accessibilityRole="button" onPress={() => setLibraryOpen(true)} style={styles.closeCameraButton}>
+              <Text style={styles.closeCameraText}>My Replays</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" onPress={onStopCamera} style={styles.closeCameraButton}>
+              <Text style={styles.closeCameraText}>Stop Camera</Text>
+            </Pressable>
+          </View>
         </View>
+        {/* My Replays over the camera screen: the camera view stays mounted and keeps recording. */}
+        {libraryOpen && <ReplayLibraryScreen cameraRunning onClose={() => setLibraryOpen(false)} />}
+        {/* Covers the live screen; the camera view above stays mounted and keeps capturing. */}
+        {instantClip && (
+          <InstantReplayViewer key={instantClip.fileName} clip={instantClip} onClose={onCloseInstantReplay} />
+        )}
         <StatusBar style="light" />
       </View>
     );
@@ -432,6 +505,10 @@ export default function App() {
       >
         <Text style={styles.buttonText}>Start Camera</Text>
       </Pressable>
+      <Pressable accessibilityRole="button" onPress={() => setLibraryOpen(true)} style={styles.linkButton}>
+        <Text style={styles.linkText}>My Replays</Text>
+      </Pressable>
+      {libraryOpen && <ReplayLibraryScreen onClose={() => setLibraryOpen(false)} />}
       {/* A recording finished by Stop Camera reports here. */}
       {banner && (
         <View style={styles.homeBanner}>
@@ -751,6 +828,22 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 10,
   },
+  replayRow: {
+    flexDirection: 'row',
+    alignSelf: 'stretch',
+    marginBottom: 10,
+  },
+  replayRowButton: {
+    flex: 1,
+    minWidth: 0,
+    marginBottom: 0,
+    marginHorizontal: 4,
+    paddingHorizontal: 8,
+  },
+  instantButton: {
+    backgroundColor: '#5b3cc4',
+    alignItems: 'center',
+  },
   durationRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -797,6 +890,10 @@ const styles = StyleSheet.create({
   bufferTitle: {
     fontSize: 13,
     fontWeight: '700',
+  },
+  cameraLinks: {
+    flexDirection: 'row',
+    justifyContent: 'center',
   },
   closeCameraButton: {
     marginTop: 12,

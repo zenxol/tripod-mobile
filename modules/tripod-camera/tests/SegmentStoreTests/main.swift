@@ -3,7 +3,8 @@
 //
 // Compiled together with ../../ios/SegmentStore.swift and ../../ios/ReplayPlanning.swift and run by CI:
 //   swiftc -swift-version 5 modules/tripod-camera/ios/SegmentStore.swift \
-//     modules/tripod-camera/ios/ReplayPlanning.swift \
+//     modules/tripod-camera/ios/ReplayPlanning.swift modules/tripod-camera/ios/PhotosSaving.swift \
+//     modules/tripod-camera/ios/InstantReplayRegistry.swift \
 //     modules/tripod-camera/tests/SegmentStoreTests/main.swift -o segment-store-tests
 //   ./segment-store-tests
 // Exits with status 1 if any check fails.
@@ -660,6 +661,170 @@ test("a missing replay file is reported without asking for permission") {
   check(errorCode(result) == "ERR_REPLAY_MISSING", "result \(result)")
   check(adds.value == 0 && asks.value == 0, "adds \(adds.value) permission prompts \(asks.value)")
   try? FileManager.default.removeItem(at: fixture.root)
+}
+
+// MARK: - Instant Replay clips
+
+let pressTime = Date(timeIntervalSince1970: 1_800_000_000)
+
+test("instant replay clips use their own prefix and never look like saved replays") {
+  let name = ReplayFileNaming.makeFileName(date: pressTime, fileExtension: "mp4", prefix: "instant", isTaken: { _ in false })!
+  check(name.hasPrefix("instant_") && name.hasSuffix(".mp4"), "name \(name)")
+  let replays = URL(fileURLWithPath: "/app/Documents/Replays")
+  check(!PhotosSaveCoordinator.isEligible(replays.appendingPathComponent(name), replaysDirectory: replays),
+        "a viewer clip was eligible for Photos")
+}
+
+test("closing the viewer deletes the clip right away when nothing is saving it") {
+  let registry = InstantReplayRegistry()
+  registry.register("instant_a.mp4", pressedAt: pressTime)
+  check(registry.requestClose("instant_a.mp4"), "clip kept after close")
+  check(!registry.isOpen("instant_a.mp4") && registry.openCount == 0, "clip still registered")
+  check(registry.beginSave("instant_a.mp4") == .unknown, "a closed clip could still be saved")
+}
+
+test("closing during a save defers deletion until the copy is done") {
+  let registry = InstantReplayRegistry()
+  registry.register("instant_b.mp4", pressedAt: pressTime)
+  check(registry.beginSave("instant_b.mp4") == .start(pressedAt: pressTime), "save did not start")
+  check(!registry.requestClose("instant_b.mp4"), "clip deleted while it was being copied")
+  check(registry.endSave("instant_b.mp4", savedReplayName: "replay_x.mp4"), "clip not deleted after the save finished")
+  check(registry.openCount == 0, "clip still registered")
+}
+
+test("a viewed clip is saved once; repeat saves return the first copy") {
+  let registry = InstantReplayRegistry()
+  registry.register("instant_c.mp4", pressedAt: pressTime)
+  check(registry.beginSave("instant_c.mp4") == .start(pressedAt: pressTime), "first save did not start")
+  check(registry.beginSave("instant_c.mp4") == .busy, "second concurrent save was allowed")
+  check(!registry.endSave("instant_c.mp4", savedReplayName: "replay_c.mp4"), "open clip deleted after saving")
+  check(registry.beginSave("instant_c.mp4") == .alreadySaved("replay_c.mp4"), "repeat save would copy again")
+  check(registry.isOpen("instant_c.mp4"), "clip closed by saving")
+}
+
+test("a failed copy can be retried") {
+  let registry = InstantReplayRegistry()
+  registry.register("instant_d.mp4", pressedAt: pressTime)
+  _ = registry.beginSave("instant_d.mp4")
+  check(!registry.endSave("instant_d.mp4", savedReplayName: nil), "clip deleted after a failed copy")
+  check(registry.beginSave("instant_d.mp4") == .start(pressedAt: pressTime), "retry after failure refused")
+}
+
+test("several open clips are tracked independently") {
+  let registry = InstantReplayRegistry()
+  for i in 1...5 {
+    registry.register("instant_\(i).mp4", pressedAt: pressTime)
+  }
+  check(registry.openCount == 5, "open \(registry.openCount)")
+  for i in 1...5 {
+    check(registry.requestClose("instant_\(i).mp4"), "clip \(i) not released")
+  }
+  check(registry.openCount == 0, "leaked \(registry.openCount) clips")
+  check(registry.requestClose("instant_unknown.mp4"), "unknown clip not deletable")
+}
+
+// MARK: - My Replays index
+
+func libraryEntry(_ id: String, minutesAgo: Double, asset: String? = nil, local: Bool = false) -> ReplayLibraryEntry {
+  ReplayLibraryEntry(
+    id: id, displayName: nil, createdAt: Date(timeIntervalSince1970: 1_800_000_000 - minutesAgo * 60),
+    durationSeconds: 20, width: 1080, height: 1920, frameRate: 60,
+    photosAssetId: asset, hasLocalCopy: local)
+}
+
+test("library lists newest first and survives a restart") {
+  let dir = scratchDirectory()
+  let url = dir.appendingPathComponent("Support/replay-library.json")
+  let index = ReplayLibraryIndex(url: url)
+  try? index.add(libraryEntry("replay_b.mp4", minutesAgo: 10, asset: "B"))
+  try? index.add(libraryEntry("replay_a.mp4", minutesAgo: 30, asset: "A"))
+  try? index.add(libraryEntry("replay_c.mp4", minutesAgo: 1, local: true))
+  check(index.all().map(\.id) == ["replay_c.mp4", "replay_b.mp4", "replay_a.mp4"], "order \(index.all().map(\.id))")
+  let reopened = ReplayLibraryIndex(url: url) // app restart
+  check(reopened.all() == index.all(), "index not restored after restart")
+  try? FileManager.default.removeItem(at: dir)
+}
+
+test("rename changes only the display name, persists, and clears with an empty name") {
+  let dir = scratchDirectory()
+  let url = dir.appendingPathComponent("replay-library.json")
+  let index = ReplayLibraryIndex(url: url)
+  try? index.add(libraryEntry("replay_a.mp4", minutesAgo: 5, asset: "ASSET-A"))
+  let renamed = try? index.rename("replay_a.mp4", to: "  Great\nrally  ")
+  check(renamed?.displayName == "Great rally", "name \(String(describing: renamed?.displayName))")
+  check(renamed?.photosAssetId == "ASSET-A" && renamed?.id == "replay_a.mp4", "rename changed the Photos reference")
+  check(ReplayLibraryIndex(url: url).entry("replay_a.mp4")?.displayName == "Great rally", "name lost after restart")
+  let long = String(repeating: "x", count: 200)
+  check((try? index.rename("replay_a.mp4", to: long))?.displayName?.count == ReplayLibraryIndex.maxDisplayNameLength, "long name not capped")
+  check((try? index.rename("replay_a.mp4", to: "   "))?.displayName == nil, "empty name not cleared")
+  var missingError: String?
+  do { _ = try index.rename("replay_gone.mp4", to: "x") } catch { missingError = (error as? ReplayError)?.code }
+  check(missingError == "ERR_NOT_IN_LIBRARY", "renaming a removed replay: \(String(describing: missingError))")
+  try? FileManager.default.removeItem(at: dir)
+}
+
+test("remove drops only the index entry and is not undone by a restart") {
+  let dir = scratchDirectory()
+  let url = dir.appendingPathComponent("replay-library.json")
+  let index = ReplayLibraryIndex(url: url)
+  try? index.add(libraryEntry("replay_a.mp4", minutesAgo: 5, asset: "ASSET-A"))
+  try? index.add(libraryEntry("replay_b.mp4", minutesAgo: 6, asset: "ASSET-B"))
+  let removed = try? index.remove("replay_a.mp4")
+  check(removed?.photosAssetId == "ASSET-A", "removed entry not returned (needed to decide about files)")
+  check(ReplayLibraryIndex(url: url).all().map(\.id) == ["replay_b.mp4"], "removal not persisted")
+  do {
+    let again = try index.remove("replay_a.mp4")
+    check(again == nil, "removing twice returned an entry")
+  } catch {
+    check(false, "removing twice threw \(error)")
+  }
+  try? FileManager.default.removeItem(at: dir)
+}
+
+test("re-adding keeps the user's name; migration never duplicates") {
+  let dir = scratchDirectory()
+  let index = ReplayLibraryIndex(url: dir.appendingPathComponent("replay-library.json"))
+  try? index.add(libraryEntry("replay_a.mp4", minutesAgo: 5, local: true))
+  _ = try? index.rename("replay_a.mp4", to: "Match point")
+  try? index.add(libraryEntry("replay_a.mp4", minutesAgo: 5, asset: "ASSET-A", local: true))
+  check(index.entry("replay_a.mp4")?.displayName == "Match point", "name lost when the entry was updated")
+  check(index.entry("replay_a.mp4")?.photosAssetId == "ASSET-A", "Photos id not recorded")
+  let added = (try? index.importMissing([
+    libraryEntry("replay_a.mp4", minutesAgo: 5, local: true),
+    libraryEntry("replay_old.mp4", minutesAgo: 500, local: true),
+  ])) ?? -1
+  check(added == 1 && index.all().count == 2, "migration added \(added), total \(index.all().count)")
+  try? FileManager.default.removeItem(at: dir)
+}
+
+test("a corrupt index starts empty and keeps the bad file aside") {
+  let dir = scratchDirectory()
+  let url = dir.appendingPathComponent("replay-library.json")
+  try? Data("not json".utf8).write(to: url)
+  let index = ReplayLibraryIndex(url: url)
+  check(index.all().isEmpty, "corrupt index produced entries")
+  check(FileManager.default.fileExists(atPath: url.appendingPathExtension("corrupt").path), "corrupt file not kept aside")
+  try? index.add(libraryEntry("replay_a.mp4", minutesAgo: 1, asset: "A"))
+  check(ReplayLibraryIndex(url: url).all().count == 1, "index unusable after corruption")
+  try? FileManager.default.removeItem(at: dir)
+}
+
+test("availability: missing Photos items and missing permission are told apart") {
+  let inPhotos = libraryEntry("r1.mp4", minutesAgo: 1, asset: "A")
+  check(ReplayAvailability.evaluate(inPhotos, localFileExists: false, canReadPhotos: true, photosAssetExists: true) == .photos, "photos")
+  check(ReplayAvailability.evaluate(inPhotos, localFileExists: false, canReadPhotos: true, photosAssetExists: false) == .missing, "deleted from Photos")
+  check(ReplayAvailability.evaluate(inPhotos, localFileExists: false, canReadPhotos: false, photosAssetExists: nil) == .needsPermission, "no permission")
+  let localOnly = libraryEntry("r2.mp4", minutesAgo: 1, local: true)
+  check(ReplayAvailability.evaluate(localOnly, localFileExists: true, canReadPhotos: false, photosAssetExists: nil) == .local, "local copy")
+  check(ReplayAvailability.evaluate(localOnly, localFileExists: false, canReadPhotos: true, photosAssetExists: nil) == .missing, "local copy deleted")
+}
+
+test("Tripod's own copy is deleted only after Photos is confirmed to have the video") {
+  let both = libraryEntry("r.mp4", minutesAgo: 1, asset: "A", local: true)
+  check(ReplayAvailability.shouldDeleteLocalCopy(both, photosAssetConfirmed: true), "duplicate kept")
+  check(!ReplayAvailability.shouldDeleteLocalCopy(both, photosAssetConfirmed: false), "deleted the only verified copy")
+  let notInPhotos = libraryEntry("r.mp4", minutesAgo: 1, local: true)
+  check(!ReplayAvailability.shouldDeleteLocalCopy(notInPhotos, photosAssetConfirmed: true), "deleted a copy Photos never had")
 }
 
 print("\(checks - failures)/\(checks) checks passed")

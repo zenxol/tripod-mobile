@@ -1,6 +1,6 @@
 # Tripod Mobile
 
-iPhone version of Tripod (pickleball instant replay). **Current state: home screen, live rear-camera preview, plain Start/Stop video recording, a Start/Stop Buffer control for the rolling replay buffer, and Save Replay (the previous 10–120 s as an MP4, also added to the Photos library)** (native Swift/AVFoundation module in `modules/tripod-camera`). There's no replay viewer or replay library yet.
+iPhone version of Tripod (pickleball instant replay). **Current state: home screen, live rear-camera preview, plain Start/Stop video recording, a Start/Stop Buffer control for the rolling replay buffer, Save Replay (the previous 10–120 s as an MP4, also added to the Photos library), and an Instant Replay viewer that plays the previous X seconds while recording continues** (native Swift/AVFoundation module in `modules/tripod-camera`, playback with `expo-video`). There's no replay library yet.
 
 | | |
 |---|---|
@@ -79,6 +79,9 @@ A local Expo module (Expo Modules API, Swift). Expo autolinking picks up every f
 | `ios/ReplayExporter.swift` | Save Replay with AVFoundation: composition of the trimmed segments, passthrough MP4 export, `Documents/Replays`, then Photos |
 | `ios/PhotosSaving.swift` | Pure Photos logic: which files may go to Photos, permission outcomes, the no-duplicates ledger (unit-tested) |
 | `ios/PhotosLibrarySaver.swift` | PhotoKit: add-only permission and adding a replay video to the library |
+| `ios/ReplayLibraryIndex.swift` | Pure My Replays index: persisted entries, rename/remove, availability rules (unit-tested) |
+| `ios/ReplayLibrary.swift` | My Replays with PhotoKit: read permission, copies from Photos for playback and sharing, thumbnails, migration |
+| `ios/InstantReplayRegistry.swift` | Pure Instant Replay clip bookkeeping: delete on close (deferred while saving), save at most once (unit-tested) |
 | `index.ts` | TypeScript wrapper. Uses `requireOptionalNativeModule`, so Expo Go and web show a message instead of crashing |
 
 Camera frames go directly from the session to the preview layer and the movie file; nothing crosses the JavaScript bridge. The camera permission text is `ios.infoPlist.NSCameraUsageDescription` in `app.json`.
@@ -108,9 +111,26 @@ Camera frames go directly from the session to the preview layer and the movie fi
 **Saving replays to Photos (Task 5B):**
 - **When:** after a replay is exported, verified and moved into `Documents/Replays`, it is added to the Photos library. The UI shows *Exporting replay…* → *Saving to Photos…* (`onReplayProgress`) → *Saved to Photos*, only once PhotoKit confirms.
 - **Permission:** add-only (`PHPhotoLibrary.requestAuthorization(for: .addOnly)`; `NSPhotoLibraryAddUsageDescription` in `app.json`). Tripod can add videos but can't see the library. No entitlement or paid account is needed. iOS asks the first time a replay is saved.
-- **What goes to Photos:** only `replay_*.mp4` files directly in `Documents/Replays`. Buffer segments and partial exports are rejected by `PhotosSaveCoordinator.isEligible`. Photos gets a copy; the app keeps its own file whatever happens.
+- **What goes to Photos:** only `replay_*.mp4` files directly in `Documents/Replays`. Buffer segments and partial exports are rejected by `PhotosSaveCoordinator.isEligible`. Photos gets a copy. Since Task 6, Tripod deletes its own copy once Photos confirms the save; it keeps the copy only when the Photos step failed or was denied.
 - **No duplicates:** add-only access can't look into the library, so `Library/Application Support/Tripod/photos-saved.json` records each replay added. A retry of a recorded replay adds nothing, and a second save of the same file while one is running is refused.
 - **Failures:** if permission is denied or restricted, or Photos rejects the file, the replay stays in Files. The result has `savedToPhotos: false` plus `photosErrorCode`/`photosErrorMessage`, and the error banner is tappable to retry (or to open Settings when denied) via `saveReplayToPhotos(fileName)`.
+
+**Instant Replay viewer (Task 5C; `components/InstantReplayViewer.tsx`, `prepareInstantReplay(seconds)`):**
+- **Snapshot:** the press goes through the same path as Save Replay (endpoint from the capture clock, cut, protected window, passthrough export), but the clip is written to `tmp/instant-replay/instant_*.mp4`. That file is a fixed copy, so recording more footage can't change what is being watched. Nothing goes to Photos automatically.
+- **Recording continues:** the viewer is an overlay on the camera screen. `TripodCameraView` stays mounted, the capture session and buffer keep running, and playback only reads the finished temporary file. **Return to Live** removes the overlay, showing the live preview that never stopped.
+- **Controls (`expo-video`):** play/pause (Play at the end starts over), a draggable timeline (pauses while dragging, using `scrubbingModeOptions`), ±1 frame, 0.25×/0.5×/1×, and current/total time. expo-video 58 seeks on iOS with zero tolerance by default, so seeks are exact. A frame step moves the playhead by 1/frame-rate, which lands on the neighbouring frame when frames are evenly spaced (as at a locked capture rate). It is not a decoder-level step.
+- **Save to Photos from the viewer** (`saveInstantReplay(fileName)`): copies exactly the viewed clip into `Documents/Replays` as a new `replay_*.mp4` (via the work folder), then runs the Photos step. Saving again returns the first copy, and a second save while one runs is refused (`InstantReplayRegistry`).
+- **Cleanup:** closing the viewer (or Stop Camera) deletes the temporary clip. If a save is still copying it, deletion waits until the copy is done. The folder is emptied on launch. Saved replays and Photos items are never touched.
+- `app.json` configures the `expo-video` plugin with background playback and Picture in Picture off, so no background modes are added.
+
+**My Replays (Task 6; `components/ReplayLibraryScreen.tsx`, `ios/ReplayLibrary.swift`, `ios/ReplayLibraryIndex.swift`):**
+- **Storage:** Photos is the permanent home of saved replays. Tripod keeps a small index (`Library/Application Support/Tripod/replay-library.json`) of the Photos items it created: Photos identifier, date, duration, size, frame rate and optional display name. It never lists the rest of the Photos library.
+- **Permission:** saving uses add-only access. My Replays asks for read access (`NSPhotoLibraryUsageDescription`) the first time it opens. "Limit Access" is enough, because items Tripod creates stay visible to it. `PHPhotoLibraryPreventAutomaticLimitedAccessAlert` stops iOS from re-prompting to select more photos.
+- **Playback and sharing:** the video is copied from Photos (downloading from iCloud if needed) into `tmp/library-playback/`. The copy plays in the Task 5C viewer (library mode: Share and Close) or goes to the iOS share sheet (React Native `Share`), and is deleted afterwards and on launch. Thumbnails are cached in `Library/Caches/Tripod/thumbnails`.
+- **Rename** changes only the display name in the index. **Remove from Library** deletes only the index entry; the Photos item is never deleted. If the replay never reached Photos, removing also deletes Tripod's only copy, and the confirmation says so.
+- **Missing videos:** each replay shows where it can play from (`local`, `photos`, `needsPermission`, `missing`). A replay deleted from Photos, or not in a limited selection, is marked "Missing from Photos" and can be removed.
+- **Older replays:** replays from Tasks 5A/5B that are still in `Documents/Replays` are added to the index the first time My Replays opens. Tripod's copy is then deleted once read access confirms Photos has the video.
+- **Recording:** from the camera screen, My Replays opens as an overlay, so the camera view stays mounted and capture plus the buffer keep running.
 
 **Recording (Task 3B milestone, used while the buffer is off):**
 - **Format:** picked from the camera's actual formats. It tries 1080p60, then 1080p30, then 720p60, then 720p30, then the default `.high` preset. Only 8-bit SDR formats are used; it prefers non-binned formats and the widest field of view. The frame rate is locked (min = max), and drops to 30 fps while the phone reports serious thermal pressure.
@@ -127,6 +147,8 @@ Because of this module, **Expo Go can no longer show the camera**. The home scre
 
 ```
 App.tsx                         home screen, camera + recording + buffer controls, buffer diagnostics, permission-denied state
+components/InstantReplayViewer.tsx  replay player overlay (expo-video): Instant Replay and My Replays
+components/ReplayLibraryScreen.tsx  My Replays list: play, share, rename, remove from library
 app.json                        app config (name, bundle ID, iOS settings, camera permission text, Files app access)
 index.ts                        entry point
 modules/tripod-camera/          native Swift camera module (see above)

@@ -19,6 +19,11 @@ import os
  5. The verified replay is added to the Photos library (add-only access) as a copy; the app keeps
     its own file whatever happens. A ledger of added replays prevents duplicates on retry
     (`PhotosSaveCoordinator`). A failed Photos step is reported; `saveToPhotos` retries it.
+
+ Instant Replay uses steps 1–4 with `tmp/instant-replay/instant_*.mp4` as the destination: a fixed,
+ self-contained snapshot the viewer plays while recording continues. Saving from the viewer copies
+ that exact file into Documents/Replays (once) and then runs step 5. `InstantReplayRegistry` keeps
+ the clip until the viewer closes it and no save is still copying it.
  */
 final class ReplaySaver: @unchecked Sendable {
   static let shared = ReplaySaver(buffer: CameraSessionController.shared.buffer)
@@ -61,6 +66,173 @@ final class ReplaySaver: @unchecked Sendable {
     progress: @escaping (String) -> Void,
     completion: @escaping (Result<[String: Any], ReplayError>) -> Void
   ) {
+    reserve(seconds: seconds, purpose: "Replay") { [self] reserved in
+      guard case .success(let (reservation, pressedAt)) = reserved else {
+        if case .failure(let error) = reserved { completion(.failure(error)) }
+        return
+      }
+      jobs.enqueue { [self] in
+        let exported = await export(reservation, pressedAt: pressedAt, into: Self.replaysDirectory, prefix: "replay")
+        guard case .success(var info) = exported, let fileName = info["fileName"] as? String else {
+          completion(exported)
+          return
+        }
+        // Only a verified replay in Documents/Replays reaches this point.
+        ReplayLibrary.shared.recordExported(fileName: fileName, createdAt: pressedAt, info: info)
+        progress("savingToPhotos")
+        let photos = await addToPhotos(fileName: fileName)
+        info.merge(Self.photosFields(photos)) { _, new in new }
+        completion(.success(info))
+      }
+    }
+  }
+
+  // MARK: - Instant Replay
+
+  /// Temporary clips for the Instant Replay viewer. App-private, never added to Photos directly,
+  /// deleted when the viewer closes them and emptied on launch.
+  static var instantDirectory: URL {
+    FileManager.default.temporaryDirectory.appendingPathComponent("instant-replay", isDirectory: true)
+  }
+
+  private let instantClips = InstantReplayRegistry()
+
+  /// Snapshots the previous `seconds` into a fixed temporary clip for the viewer, using the same
+  /// endpoint capture, cut, protection and export as Save Replay. Nothing goes to Photos.
+  /// Completes with { uri, fileName, durationSeconds, frameRate, width, height, ... }.
+  func prepareInstantReplay(seconds: Double, completion: @escaping (Result<[String: Any], ReplayError>) -> Void) {
+    reserve(seconds: seconds, purpose: "Instant replay") { [self] reserved in
+      guard case .success(let (reservation, pressedAt)) = reserved else {
+        if case .failure(let error) = reserved { completion(.failure(error)) }
+        return
+      }
+      jobs.enqueue { [self] in
+        let exported = await export(reservation, pressedAt: pressedAt, into: Self.instantDirectory, prefix: "instant")
+        if case .success(let info) = exported, let fileName = info["fileName"] as? String {
+          instantClips.register(fileName, pressedAt: pressedAt)
+        }
+        completion(exported)
+      }
+    }
+  }
+
+  /// Saves exactly the clip shown in the viewer: copies it into Documents/Replays as a permanent
+  /// replay (once), then adds that to Photos. A second call returns the first result without
+  /// copying or adding again. Completes like `save` (savedToPhotos, photosErrorCode, ...).
+  func saveInstantReplay(
+    fileName: String,
+    progress: @escaping (String) -> Void,
+    completion: @escaping (Result<[String: Any], ReplayError>) -> Void
+  ) {
+    guard Self.isInstantClipName(fileName) else {
+      return completion(.failure(ReplayError(code: "ERR_REPLAY_CLOSED", message: "That replay is no longer available.")))
+    }
+    switch instantClips.beginSave(fileName) {
+    case .unknown:
+      completion(.failure(ReplayError(code: "ERR_REPLAY_CLOSED", message: "That replay is no longer available.")))
+    case .busy:
+      completion(.failure(ReplayError(code: "ERR_SAVE_IN_PROGRESS", message: "This replay is already being saved.")))
+    case .alreadySaved(let replayName):
+      // Already copied: only make sure it is in Photos (the ledger prevents a duplicate).
+      jobs.enqueue { [self] in
+        progress("savingToPhotos")
+        completion(.success(await finishSavedInstant(replayName: replayName, source: fileName, alreadySaved: true)))
+      }
+    case .start(let pressedAt):
+      jobs.enqueue { [self] in
+        let copied = await copyInstantToReplays(fileName, pressedAt: pressedAt)
+        var replayName: String?
+        if case .success(let name) = copied {
+          replayName = name
+        }
+        if instantClips.endSave(fileName, savedReplayName: replayName) {
+          // The viewer was closed while copying; the temporary clip is no longer needed.
+          try? FileManager.default.removeItem(at: Self.instantDirectory.appendingPathComponent(fileName))
+        }
+        guard let replayName else {
+          if case .failure(let error) = copied { completion(.failure(error)) }
+          return
+        }
+        progress("savingToPhotos")
+        completion(.success(await finishSavedInstant(replayName: replayName, source: fileName, alreadySaved: false)))
+      }
+    }
+  }
+
+  /// The viewer closed this clip: delete it now, or as soon as a running save has copied it.
+  func discardInstantReplay(fileName: String) {
+    guard Self.isInstantClipName(fileName) else { return }
+    if instantClips.requestClose(fileName) {
+      try? FileManager.default.removeItem(at: Self.instantDirectory.appendingPathComponent(fileName))
+      Self.log.info("Instant replay \(fileName, privacy: .public) discarded")
+    }
+  }
+
+  private static func isInstantClipName(_ fileName: String) -> Bool {
+    fileName.hasPrefix("instant_") && !fileName.contains("/") && fileName.hasSuffix(".mp4")
+  }
+
+  /// Copies a viewed clip into Documents/Replays under a new `replay_` name (via the work folder
+  /// and a rename, so Replays never holds a partial file). Returns the permanent file name.
+  private func copyInstantToReplays(_ fileName: String, pressedAt: Date) async -> Result<String, ReplayError> {
+    let fileManager = FileManager.default
+    let source = Self.instantDirectory.appendingPathComponent(fileName)
+    guard fileManager.fileExists(atPath: source.path) else {
+      return .failure(ReplayError(code: "ERR_REPLAY_MISSING", message: "The replay file is missing, so it can't be saved."))
+    }
+    guard let replayName = ReplayFileNaming.makeFileName(date: pressedAt, fileExtension: "mp4", isTaken: { name in
+      fileManager.fileExists(atPath: Self.replaysDirectory.appendingPathComponent(name).path)
+        || fileManager.fileExists(atPath: Self.workDirectory.appendingPathComponent(name).path)
+    }) else {
+      return .failure(ReplayError(code: "ERR_FILE", message: "Could not find a free file name for the replay."))
+    }
+    let temp = Self.workDirectory.appendingPathComponent(replayName)
+    let destination = Self.replaysDirectory.appendingPathComponent(replayName)
+    do {
+      try fileManager.createDirectory(at: Self.workDirectory, withIntermediateDirectories: true)
+      try fileManager.createDirectory(at: Self.replaysDirectory, withIntermediateDirectories: true)
+      try fileManager.copyItem(at: source, to: temp)
+      let sourceSize = (try fileManager.attributesOfItem(atPath: source.path)[.size] as? NSNumber)?.int64Value
+      let copySize = (try fileManager.attributesOfItem(atPath: temp.path)[.size] as? NSNumber)?.int64Value
+      guard sourceSize != nil, sourceSize == copySize else {
+        throw ReplayError(code: "ERR_FILE", message: "The copy is incomplete.")
+      }
+      try fileManager.moveItem(at: temp, to: destination)
+    } catch {
+      try? fileManager.removeItem(at: temp)
+      let reason = (error as? ReplayError)?.message ?? error.localizedDescription
+      return .failure(ReplayError(code: "ERR_SAVE_FAILED", message: "The replay could not be saved: \(reason)"))
+    }
+    Self.log.info("Instant replay \(fileName, privacy: .public) saved as \(replayName, privacy: .public)")
+    if let details = try? await Self.inspect(destination) {
+      ReplayLibrary.shared.recordExported(fileName: replayName, createdAt: pressedAt, info: [
+        "durationSeconds": details.durationSeconds,
+        "width": details.width,
+        "height": details.height,
+        "frameRate": details.frameRate,
+      ])
+    }
+    return .success(replayName)
+  }
+
+  private func finishSavedInstant(replayName: String, source: String, alreadySaved: Bool) async -> [String: Any] {
+    var info = Self.photosFields(await addToPhotos(fileName: replayName))
+    info["fileName"] = replayName
+    info["uri"] = Self.replaysDirectory.appendingPathComponent(replayName).absoluteString
+    info["sourceFileName"] = source
+    info["alreadySavedReplay"] = alreadySaved
+    return info
+  }
+
+  // MARK: - Reservation
+
+  /// Reads the endpoint immediately, then cuts, selects and protects the window (see
+  /// RollingBufferRecorder.reserveReplay). Completes with the reservation and the press time.
+  private func reserve(
+    seconds: Double,
+    purpose: String,
+    completion: @escaping (Result<(RollingBufferRecorder.ReplayReservation, Date), ReplayError>) -> Void
+  ) {
     // The endpoint first, before any queue hop.
     let endpoint = buffer.captureNow()
     let pressedAt = Date()
@@ -72,30 +244,19 @@ final class ReplaySaver: @unchecked Sendable {
     }
     guard let endpoint else {
       return completion(.failure(ReplayError(
-        code: "ERR_BUFFER_NOT_STARTED", message: "Start the replay buffer before saving a replay.")))
+        code: "ERR_BUFFER_NOT_STARTED", message: "Start the replay buffer first.")))
     }
 
     buffer.reserveReplay(endpoint: endpoint, seconds: seconds) { [self] result in
       switch result {
       case .failure(let error):
-        Self.log.error("Replay not saved: \(error.code, privacy: .public) \(error.message, privacy: .public)")
+        Self.log.error("\(purpose, privacy: .public) not prepared: \(error.code, privacy: .public) \(error.message, privacy: .public)")
         completion(.failure(error))
       case .success(let reservation):
         let plan = reservation.plan
         let ahead = jobs.pendingCount
-        Self.log.info("Replay \(Int(seconds)) s requested: \(plan.duration) s available in \(plan.pieces.count) segment piece(s), \(ahead) export(s) ahead")
-        jobs.enqueue { [self] in
-          let exported = await export(reservation, pressedAt: pressedAt)
-          guard case .success(var info) = exported, let fileName = info["fileName"] as? String else {
-            completion(exported)
-            return
-          }
-          // Only a verified replay in Documents/Replays reaches this point.
-          progress("savingToPhotos")
-          let photos = await addToPhotos(fileName: fileName)
-          info.merge(Self.photosFields(photos)) { _, new in new }
-          completion(.success(info))
-        }
+        Self.log.info("\(purpose, privacy: .public) \(Int(seconds)) s requested: \(plan.duration) s available in \(plan.pieces.count) segment piece(s), \(ahead) export(s) ahead")
+        completion(.success((reservation, pressedAt)))
       }
     }
   }
@@ -130,6 +291,10 @@ final class ReplaySaver: @unchecked Sendable {
     switch result {
     case .success(let outcome):
       Self.log.info("\(fileName, privacy: .public) \(outcome.alreadySaved ? "was already in" : "added to", privacy: .public) Photos")
+      // Photos now holds the video: My Replays points at it and Tripod's own copy goes away.
+      if ReplayLibrary.shared.index.entry(fileName) != nil {
+        ReplayLibrary.shared.recordInPhotos(fileName: fileName, assetId: outcome.localIdentifier)
+      }
     case .failure(let error):
       Self.log.error("\(fileName, privacy: .public) not added to Photos: \(error.code, privacy: .public) \(error.message, privacy: .public)")
     }
@@ -151,22 +316,24 @@ final class ReplaySaver: @unchecked Sendable {
 
   // MARK: - Export job (one at a time)
 
+  /// Exports a reservation to `directory/<prefix>_<press time>_<hex>.mp4` (via the work folder),
+  /// verifies it, and releases the segment protection.
   private func export(
-    _ reservation: RollingBufferRecorder.ReplayReservation, pressedAt: Date
+    _ reservation: RollingBufferRecorder.ReplayReservation, pressedAt: Date, into directory: URL, prefix: String
   ) async -> Result<[String: Any], ReplayError> {
     let plan = reservation.plan
     let fileManager = FileManager.default
     let started = Date()
 
-    guard let fileName = ReplayFileNaming.makeFileName(date: pressedAt, fileExtension: "mp4", isTaken: { name in
-      fileManager.fileExists(atPath: Self.replaysDirectory.appendingPathComponent(name).path)
+    guard let fileName = ReplayFileNaming.makeFileName(date: pressedAt, fileExtension: "mp4", prefix: prefix, isTaken: { name in
+      fileManager.fileExists(atPath: directory.appendingPathComponent(name).path)
         || fileManager.fileExists(atPath: Self.workDirectory.appendingPathComponent(name).path)
     }) else {
       buffer.releaseSegments(reservation.lease)
       return .failure(ReplayError(code: "ERR_FILE", message: "Could not find a free file name for the replay."))
     }
     let tempURL = Self.workDirectory.appendingPathComponent(fileName)
-    let finalURL = Self.replaysDirectory.appendingPathComponent(fileName)
+    let finalURL = directory.appendingPathComponent(fileName)
 
     var details: ClipDetails?
     var skippedPieces = 0
@@ -212,6 +379,7 @@ final class ReplaySaver: @unchecked Sendable {
         "width": details?.width ?? 0,
         "height": details?.height ?? 0,
         "codec": details?.codec ?? "unknown",
+        "frameRate": RollingBufferRecorder.round(details?.frameRate ?? 0, places: 2),
         "pressedAt": Self.isoFormatter.string(from: pressedAt),
         "startedAt": Self.isoFormatter.string(from: reservation.startedAt),
         "endedAt": Self.isoFormatter.string(from: reservation.endedAt),
@@ -221,7 +389,7 @@ final class ReplaySaver: @unchecked Sendable {
       if !notes.isEmpty {
         info["note"] = notes.joined(separator: " ")
       }
-      Self.log.info("Saved \(fileName, privacy: .public): \(output.durationSeconds) s (planned \(plan.duration) s), export took \(exportSeconds) s")
+      Self.log.info("Exported \(fileName, privacy: .public): \(output.durationSeconds) s (planned \(plan.duration) s), export took \(exportSeconds) s")
       return .success(info)
     }
   }
@@ -295,6 +463,8 @@ final class ReplaySaver: @unchecked Sendable {
     let height: Int
     let codec: String
     let sizeBytes: Int64
+    /// Average frame rate of the file (used by the viewer's frame stepping).
+    let frameRate: Double
   }
 
   /// Opens the exported file; throws if it can't be read or has no video.
@@ -306,6 +476,7 @@ final class ReplaySaver: @unchecked Sendable {
     }
     let (naturalSize, transform, formatDescriptions) = try await track.load(
       .naturalSize, .preferredTransform, .formatDescriptions)
+    let frameRate = try await track.load(.nominalFrameRate)
     let displaySize = naturalSize.applying(transform)
     let codec = formatDescriptions.first.map {
       CaptureConfiguration.codecName(fourCC: CMFormatDescriptionGetMediaSubType($0))
@@ -317,7 +488,8 @@ final class ReplaySaver: @unchecked Sendable {
       width: Int(abs(displaySize.width).rounded()),
       height: Int(abs(displaySize.height).rounded()),
       codec: codec,
-      sizeBytes: size)
+      sizeBytes: size,
+      frameRate: Double(frameRate))
   }
 
   private static func time(_ seconds: Double) -> CMTime {

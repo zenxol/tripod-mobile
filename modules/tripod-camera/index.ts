@@ -181,6 +181,8 @@ export type ReplayInfo = {
   endedAt: string;
   /** Buffer segments the replay was assembled from. */
   segmentCount: number;
+  /** Average frame rate of the file. */
+  frameRate: number;
   /** How long the export took. */
   exportSeconds: number;
   /** Less footage than requested, capture pauses inside the window, or skipped segments. */
@@ -201,10 +203,59 @@ export type PhotosSaveFields = {
 
 export type ReplayPhotosResult = PhotosSaveFields & { fileName: string; uri: string };
 
+/**
+ * A fixed Instant Replay snapshot: a temporary, app-private clip (tmp/instant-replay) that the
+ * viewer plays. It never changes as recording continues. Not in Photos until saved.
+ */
+export type InstantReplayClip = Omit<ReplayInfo, keyof PhotosSaveFields>;
+
+/** Result of saving the viewed clip: the permanent replay it became, plus the Photos outcome. */
+export type InstantReplaySaveResult = ReplayPhotosResult & {
+  /** The viewer clip that was saved. */
+  sourceFileName: string;
+  /** This clip had already been saved earlier; no second copy was made. */
+  alreadySavedReplay: boolean;
+};
+
 /** Save Replay progress after the export: the verified file is being added to Photos. */
 export type ReplayStage = 'savingToPhotos';
 
 type ReplayProgressEvent = { requestId: string; stage: ReplayStage };
+
+/** Photos read access for My Replays ("limited" is enough: Tripod's own replays stay visible). */
+export type LibraryPermission = 'full' | 'limited' | 'denied' | 'restricted' | 'notDetermined';
+
+/**
+ * Where a library replay can be played from: Tripod's own copy (`local`, only while Photos doesn't
+ * have it), Photos, Photos-but-no-read-access, or nowhere (deleted from Photos).
+ */
+export type ReplayAvailability = 'local' | 'photos' | 'needsPermission' | 'missing';
+
+export type LibraryReplay = {
+  /** Stable id (the replay's original file name). */
+  id: string;
+  displayName?: string;
+  /** ISO 8601, when Save was pressed. */
+  createdAt: string;
+  durationSeconds: number;
+  width: number;
+  height: number;
+  frameRate: number;
+  inPhotos: boolean;
+  hasLocalCopy: boolean;
+  /** Present in listLibrary() results. */
+  availability?: ReplayAvailability;
+};
+
+/** A playable file for the viewer or share sheet (release it with releaseLibraryReplay). */
+export type PreparedLibraryReplay = {
+  id: string;
+  uri: string;
+  durationSeconds: number;
+  frameRate: number;
+  width: number;
+  height: number;
+};
 
 type TripodCameraEvents = {
   onRecordingFinished: (event: RecordingFinishedEvent) => void;
@@ -223,6 +274,17 @@ declare class TripodCameraNativeModule extends NativeModule<TripodCameraEvents> 
   getBufferSegments(): Promise<BufferSegment[]>;
   saveReplay(seconds: number, requestId: string): Promise<ReplayInfo>;
   saveReplayToPhotos(fileName: string): Promise<ReplayPhotosResult>;
+  prepareInstantReplay(seconds: number): Promise<InstantReplayClip>;
+  saveInstantReplay(fileName: string, requestId: string): Promise<InstantReplaySaveResult>;
+  discardInstantReplay(fileName: string): Promise<void>;
+  getLibraryPermission(): Promise<LibraryPermission>;
+  requestLibraryPermission(): Promise<LibraryPermission>;
+  listLibrary(): Promise<LibraryReplay[]>;
+  prepareLibraryReplay(id: string): Promise<PreparedLibraryReplay>;
+  releaseLibraryReplay(id: string): Promise<void>;
+  getLibraryThumbnail(id: string): Promise<string | null>;
+  renameLibraryReplay(id: string, name: string): Promise<LibraryReplay>;
+  removeLibraryReplay(id: string): Promise<void>;
 }
 
 // Optional: the module is absent in Expo Go, on web and on Android, where the app
@@ -290,6 +352,27 @@ export async function getBufferSegments(): Promise<BufferSegment[]> {
 
 let replayRequestCounter = 0;
 
+/** Runs a native call that reports progress through onReplayProgress, tagged with a request id. */
+async function withReplayProgress<T>(
+  onStage: ((stage: ReplayStage) => void) | undefined,
+  call: (module: TripodCameraNativeModule, requestId: string) => Promise<T>,
+): Promise<T> {
+  if (!CameraModule) throw unavailable();
+  const module = CameraModule;
+  replayRequestCounter += 1;
+  const requestId = `replay-${Date.now()}-${replayRequestCounter}`;
+  const subscription = onStage
+    ? module.addListener('onReplayProgress', (event) => {
+        if (event.requestId === requestId) onStage(event.stage);
+      })
+    : null;
+  try {
+    return await call(module, requestId);
+  } finally {
+    subscription?.remove();
+  }
+}
+
 /**
  * Saves the previous `seconds` of buffered footage as one MP4, up to the moment of the call,
  * while the camera keeps recording, then adds it to Photos. Calls queue and run one at a time.
@@ -303,19 +386,35 @@ export async function saveReplay(
   seconds: ReplayDuration,
   onStage?: (stage: ReplayStage) => void,
 ): Promise<ReplayInfo> {
+  return withReplayProgress(onStage, (module, requestId) => module.saveReplay(seconds, requestId));
+}
+
+/**
+ * Instant Replay: snapshots the previous `seconds` (endpoint = now) into a fixed temporary clip
+ * for the viewer. Recording continues. Nothing is added to Photos. Call discardInstantReplay()
+ * when the viewer closes. Rejects with ERR_BUFFER_NOT_STARTED, ERR_NO_FOOTAGE, ERR_EXPORT_FAILED, ...
+ */
+export async function prepareInstantReplay(seconds: ReplayDuration): Promise<InstantReplayClip> {
   if (!CameraModule) throw unavailable();
-  replayRequestCounter += 1;
-  const requestId = `replay-${Date.now()}-${replayRequestCounter}`;
-  const subscription = onStage
-    ? CameraModule.addListener('onReplayProgress', (event) => {
-        if (event.requestId === requestId) onStage(event.stage);
-      })
-    : null;
-  try {
-    return await CameraModule.saveReplay(seconds, requestId);
-  } finally {
-    subscription?.remove();
-  }
+  return CameraModule.prepareInstantReplay(seconds);
+}
+
+/**
+ * Saves exactly the clip shown in the viewer (not a newer buffer window) as a permanent replay
+ * and adds it to Photos. Saving the same clip again returns the first result without duplicating.
+ * Photos failures resolve with `savedToPhotos: false` (retry with saveReplayToPhotos(fileName)).
+ */
+export async function saveInstantReplay(
+  clipFileName: string,
+  onStage?: (stage: ReplayStage) => void,
+): Promise<InstantReplaySaveResult> {
+  return withReplayProgress(onStage, (module, requestId) => module.saveInstantReplay(clipFileName, requestId));
+}
+
+/** The viewer is done with a clip: its temporary file is deleted (after any running save). */
+export async function discardInstantReplay(clipFileName: string): Promise<void> {
+  if (!CameraModule) return;
+  return CameraModule.discardInstantReplay(clipFileName);
 }
 
 /**
@@ -325,6 +424,54 @@ export async function saveReplay(
 export async function saveReplayToPhotos(fileName: string): Promise<ReplayPhotosResult> {
   if (!CameraModule) throw unavailable();
   return CameraModule.saveReplayToPhotos(fileName);
+}
+
+// MARK: My Replays
+
+function requireModule(): TripodCameraNativeModule {
+  if (!CameraModule) throw unavailable();
+  return CameraModule;
+}
+
+export async function getLibraryPermission(): Promise<LibraryPermission> {
+  return CameraModule ? CameraModule.getLibraryPermission() : 'denied';
+}
+
+/** Shows the Photos read-access prompt the first time; afterwards returns the stored answer. */
+export async function requestLibraryPermission(): Promise<LibraryPermission> {
+  return requireModule().requestLibraryPermission();
+}
+
+/** Tripod's saved replays, newest first. Never lists anything else from Photos. */
+export async function listLibrary(): Promise<LibraryReplay[]> {
+  return CameraModule ? CameraModule.listLibrary() : [];
+}
+
+/**
+ * A local file for playing or sharing a replay (copied from Photos when needed, which can take a
+ * moment for long or iCloud-only videos). Rejects with ERR_PHOTOS_READ_DENIED,
+ * ERR_PHOTOS_ASSET_MISSING, ERR_PHOTOS_READ_FAILED, ERR_NOT_IN_LIBRARY, ...
+ */
+export async function prepareLibraryReplay(id: string): Promise<PreparedLibraryReplay> {
+  return requireModule().prepareLibraryReplay(id);
+}
+
+export async function releaseLibraryReplay(id: string): Promise<void> {
+  if (CameraModule) await CameraModule.releaseLibraryReplay(id);
+}
+
+export async function getLibraryThumbnail(id: string): Promise<string | null> {
+  return CameraModule ? CameraModule.getLibraryThumbnail(id) : null;
+}
+
+/** Changes the display name in My Replays only (empty clears it). The Photos item is unchanged. */
+export async function renameLibraryReplay(id: string, name: string): Promise<LibraryReplay> {
+  return requireModule().renameLibraryReplay(id, name);
+}
+
+/** Removes from My Replays only; the video stays in Photos. */
+export async function removeLibraryReplay(id: string): Promise<void> {
+  return requireModule().removeLibraryReplay(id);
 }
 
 /** Buffer diagnostics on every state change and every finished segment (about every 5 s). */

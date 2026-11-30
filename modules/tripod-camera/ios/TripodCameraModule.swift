@@ -85,6 +85,86 @@ public final class TripodCameraModule: Module {
         })
     }
 
+    /// Instant Replay: snapshots the previous `seconds` into a temporary app-private clip for the
+    /// viewer (same endpoint capture and export as saveReplay; nothing goes to Photos).
+    AsyncFunction("prepareInstantReplay") { (seconds: Double, promise: Promise) in
+      ReplaySaver.shared.prepareInstantReplay(seconds: seconds) { result in
+        Self.settleReplay(promise, result)
+      }
+    }
+
+    /// Saves exactly the clip shown in the viewer as a permanent replay, then adds it to Photos.
+    /// A repeat call for the same clip returns the first result instead of duplicating it.
+    AsyncFunction("saveInstantReplay") { (fileName: String, requestId: String, promise: Promise) in
+      ReplaySaver.shared.saveInstantReplay(
+        fileName: fileName,
+        progress: { [weak self] stage in
+          self?.sendEvent("onReplayProgress", ["requestId": requestId, "stage": stage])
+        },
+        completion: { result in
+          Self.settleReplay(promise, result)
+        })
+    }
+
+    /// The viewer closed the clip; the temporary file is deleted (after any running save copies it).
+    AsyncFunction("discardInstantReplay") { (fileName: String) in
+      ReplaySaver.shared.discardInstantReplay(fileName: fileName)
+    }
+
+    // MARK: My Replays (Task 6)
+
+    /// Photos read access for My Replays: "full" | "limited" | "denied" | "restricted" | "notDetermined".
+    AsyncFunction("getLibraryPermission") { () -> String in
+      ReplayLibrary.shared.permission()
+    }
+
+    /// Asks for Photos read access ("Limit Access" is enough). Only My Replays calls this.
+    AsyncFunction("requestLibraryPermission") { (promise: Promise) in
+      Task {
+        promise.resolve(await ReplayLibrary.shared.requestPermission())
+      }
+    }
+
+    /// Saved replays, newest first, with where each can be played from (`availability`).
+    AsyncFunction("listLibrary") { (promise: Promise) in
+      Task {
+        promise.resolve(await ReplayLibrary.shared.list())
+      }
+    }
+
+    /// A playable/shareable file for one replay (Tripod's copy, or a temporary copy from Photos).
+    AsyncFunction("prepareLibraryReplay") { (id: String, promise: Promise) in
+      Task {
+        Self.settleReplay(promise, await ReplayLibrary.shared.prepare(id))
+      }
+    }
+
+    /// Deletes the temporary copy made by prepareLibraryReplay.
+    AsyncFunction("releaseLibraryReplay") { (id: String) in
+      ReplayLibrary.shared.release(id)
+    }
+
+    AsyncFunction("getLibraryThumbnail") { (id: String, promise: Promise) in
+      Task {
+        promise.resolve(await ReplayLibrary.shared.thumbnail(id))
+      }
+    }
+
+    /// Display name only; the Photos item is not changed. An empty name clears it.
+    AsyncFunction("renameLibraryReplay") { (id: String, name: String, promise: Promise) in
+      Self.settleReplay(promise, ReplayLibrary.shared.rename(id, to: name))
+    }
+
+    /// Removes the replay from My Replays; the Photos item is never deleted.
+    AsyncFunction("removeLibraryReplay") { (id: String, promise: Promise) in
+      switch ReplayLibrary.shared.remove(id) {
+      case .success:
+        promise.resolve(nil)
+      case .failure(let error):
+        promise.reject(error.code, error.message)
+      }
+    }
+
     /// Adds an already saved replay (by file name) to Photos; used to retry. Never duplicates.
     AsyncFunction("saveReplayToPhotos") { (fileName: String, promise: Promise) in
       ReplaySaver.shared.saveToPhotos(fileName: fileName) { result in

@@ -13,6 +13,8 @@
       "infoPlist": {
         "NSCameraUsageDescription": "Tripod uses the camera to show and record the court for instant replays.",
         "NSPhotoLibraryAddUsageDescription": "Tripod adds the instant replays you save to your Photos library.",
+        "NSPhotoLibraryUsageDescription": "My Replays plays, previews and shares the replays Tripod saved to Photos. Limited access is enough; Tripod only looks at its own replays.",
+        "PHPhotoLibraryPreventAutomaticLimitedAccessAlert": true,
         "UIFileSharingEnabled": true,
         "LSSupportsOpeningDocumentsInPlace": true
       }
@@ -28,6 +30,15 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "plugins": [
+      [
+        "expo-video",
+        {
+          "supportsBackgroundPlayback": false,
+          "supportsPictureInPicture": false
+        }
+      ]
+    ]
   }
 }

@@ -179,6 +179,10 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
       try? FileManager.default.removeItem(at: RollingBufferRecorder.directory)
       // Partial replay exports from a crash; finished replays live in Documents/Replays.
       try? FileManager.default.removeItem(at: ReplaySaver.workDirectory)
+      // Instant Replay viewer clips are temporary; none survive a relaunch.
+      try? FileManager.default.removeItem(at: ReplaySaver.instantDirectory)
+      // Temporary copies made from Photos for playing or sharing My Replays.
+      try? FileManager.default.removeItem(at: ReplayLibrary.playbackDirectory)
     }
   }
 
