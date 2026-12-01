@@ -76,8 +76,9 @@ final class TripodCameraView: ExpoView {
   /// `payload` is `{ state, message?, settings? }` from CameraSessionController.
   private func handleCameraEvent(_ payload: [String: Any]) {
     if payload["state"] as? String == CameraState.running.rawValue, let connection = previewLayer.connection {
-      // Same rotation as the recording connection, so preview and file always match.
-      CaptureConfiguration.applyRotation(to: connection)
+      // Portrait interface: the preview always uses the portrait rotation (it stays correct on
+      // screen however the phone is held). Recordings use the physical orientation instead.
+      CaptureConfiguration.applyPreviewRotation(to: connection)
     }
     onCameraStateChange(payload)
   }

@@ -36,6 +36,8 @@ jobs:
             modules/tripod-camera/ios/PhotosSaving.swift \
             modules/tripod-camera/ios/InstantReplayRegistry.swift \
             modules/tripod-camera/ios/ReplayLibraryIndex.swift \
+            modules/tripod-camera/ios/CameraLensPolicy.swift \
+            modules/tripod-camera/ios/CaptureOrientation.swift \
             modules/tripod-camera/tests/SegmentStoreTests/main.swift \
             -o "$RUNNER_TEMP/segment-store-tests"
           "$RUNNER_TEMP/segment-store-tests"

@@ -4,10 +4,13 @@ import { Alert, Linking, Pressable, StyleSheet, Text, View } from 'react-native'
 
 import {
   type BufferStatus,
+  type CameraLens,
+  type CameraLensInfo,
   type CameraStateChangeEvent,
   type CaptureSettings,
   DEFAULT_REPLAY_DURATION,
   type InstantReplayClip,
+  LENS_LABELS,
   REPLAY_DURATIONS,
   type RecordingFinishedEvent,
   type ReplayDuration,
@@ -17,12 +20,14 @@ import {
   addBufferStatusListener,
   addRecordingFinishedListener,
   discardInstantReplay,
+  getCameraLenses,
   getCameraPermissionStatusAsync,
   isCameraModuleAvailable,
   prepareInstantReplay,
   requestCameraPermissionAsync,
   saveReplay,
   saveReplayToPhotos,
+  setCameraLens,
   startBuffer,
   startRecording,
   stopBuffer,
@@ -71,9 +76,16 @@ export default function App() {
   const preparingInstantRef = useRef(false);
   const cameraOpenRef = useRef(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
+  const [lensInfo, setLensInfo] = useState<CameraLensInfo | null>(null);
+  const [lensSwitching, setLensSwitching] = useState(false);
 
   useEffect(() => {
     cameraOpenRef.current = mode === 'camera';
+    if (mode === 'camera') {
+      getCameraLenses()
+        .then(setLensInfo)
+        .catch(() => setLensInfo(null));
+    }
   }, [mode]);
 
   // Every recording ending (requested or not) arrives here: the single source of truth for UI state.
@@ -251,14 +263,50 @@ export default function App() {
     }
   };
 
+  /** Why the lens can't change right now (native code enforces the same rules), or null. */
+  const lensBlockReason = (): string | null => {
+    if (phase !== 'idle') return 'Stop recording before switching lenses.';
+    const buffering =
+      bufferRequest !== 'none' || (bufferStatus != null && BUFFER_ACTIVE_STATES.has(bufferStatus.state));
+    if (buffering) return 'Stop the replay buffer before switching lenses. Switching restarts the camera and would cut the buffer.';
+    if (savingCount > 0 || preparingInstant) return 'Wait until the replay has finished saving, then switch lenses.';
+    if (cameraStatus.state !== 'running') return 'Wait for the camera to be live, then switch lenses.';
+    return null;
+  };
+
+  const onSelectLens = async (lens: CameraLens) => {
+    if (lensSwitching || lens === (captureSettings?.lens ?? lensInfo?.current)) return;
+    const reason = lensBlockReason();
+    if (reason) {
+      setBanner({ kind: 'info', text: reason });
+      return;
+    }
+    setLensSwitching(true);
+    try {
+      const settings = await setCameraLens(lens);
+      setLensInfo((info) => (info ? { ...info, current: lens, preferred: lens } : info));
+      console.log(`[camera] lens ${LENS_LABELS[lens]}: ${settings.width}×${settings.height} @ ${settings.fps} fps`);
+    } catch (e) {
+      setBanner({ kind: 'error', text: `Couldn't switch to ${LENS_LABELS[lens]}: ${errorMessage(e)}` });
+    } finally {
+      setLensSwitching(false);
+    }
+  };
+
   const onCameraEvent = (event: CameraStateChangeEvent) => {
     setCameraStatus(event);
     const next = event.settings;
     if (next) {
       setCaptureSettings((previous) => {
-        const changed = !previous || formatSettings(previous) !== formatSettings(next) || previous.note !== next.note;
+        const changed =
+          !previous ||
+          formatSettings(previous) !== formatSettings(next) ||
+          previous.note !== next.note ||
+          describeOrientation(previous) !== describeOrientation(next);
         if (changed) {
-          console.log(`[camera] ${formatSettings(next)}${next.note ? ` (${next.note})` : ''}`);
+          console.log(
+            `[camera] ${formatSettings(next)} · ${describeOrientation(next)}${next.note ? ` (${next.note})` : ''}`,
+          );
         }
         return changed ? next : previous;
       });
@@ -341,10 +389,22 @@ export default function App() {
               {captureSettings.note ? `\n${captureSettings.note}` : ''}
             </Text>
           )}
+          {captureSettings?.videoShape && (
+            <Text style={[styles.settingsText, styles.topBarSpacing]}>{describeOrientation(captureSettings)}</Text>
+          )}
           {showBufferPanel && bufferStatus && <BufferPanel status={bufferStatus} />}
         </View>
         <View style={styles.cameraBottomBar}>
           {banner && <BannerView banner={banner} onPress={() => onBannerPress(banner)} />}
+          {lensInfo && lensInfo.available.length > 1 && (
+            <LensSelector
+              available={lensInfo.available}
+              current={captureSettings?.lens ?? lensInfo.current ?? lensInfo.preferred}
+              blocked={lensSwitching || lensBlockReason() != null}
+              switching={lensSwitching}
+              onSelect={(lens) => void onSelectLens(lens)}
+            />
+          )}
           <View style={styles.durationRow} accessibilityRole="radiogroup">
             {REPLAY_DURATIONS.map((seconds) => (
               <Pressable
@@ -542,6 +602,43 @@ function BannerView({ banner, onPress }: { banner: Banner; onPress: () => void }
   );
 }
 
+/** 0.5× / 1× physical lens choice. Dimmed (but tappable, to explain why) while switching is unsafe. */
+function LensSelector({
+  available,
+  current,
+  blocked,
+  switching,
+  onSelect,
+}: {
+  available: CameraLens[];
+  current: CameraLens;
+  blocked: boolean;
+  switching: boolean;
+  onSelect: (lens: CameraLens) => void;
+}) {
+  // Wider lens first, like the Camera app.
+  const ordered = (['ultraWide', 'wide'] as const).filter((lens) => available.includes(lens));
+  return (
+    <View style={styles.lensRow} accessibilityRole="radiogroup" accessibilityLabel="Camera lens">
+      {ordered.map((lens) => {
+        const selected = lens === current;
+        return (
+          <Pressable
+            key={lens}
+            accessibilityRole="radio"
+            accessibilityState={{ selected, disabled: blocked && !selected }}
+            onPress={() => onSelect(lens)}
+            style={[styles.lensChip, selected && styles.lensChipSelected, blocked && !selected && styles.lensChipBlocked]}
+          >
+            <Text style={[styles.lensText, selected && styles.lensTextSelected]}>{LENS_LABELS[lens]}</Text>
+          </Pressable>
+        );
+      })}
+      {switching && <Text style={styles.lensNote}>Switching…</Text>}
+    </View>
+  );
+}
+
 /** Minimal replay-buffer diagnostics (Task 4A test UI). */
 function BufferPanel({ status }: { status: BufferStatus }) {
   const last = status.lastSegment;
@@ -653,8 +750,22 @@ function describeCameraStatus({ state, message }: CameraStateChangeEvent): strin
   }
 }
 
+/** Landscape needs the phone mounted sideways; the orientation is fixed while a run is active. */
+function describeOrientation(s: CaptureSettings): string {
+  if (s.orientationLocked) {
+    return s.videoShape === 'landscape'
+      ? 'Recording landscape 16:9 (fixed until stopped)'
+      : 'Recording portrait 9:16 (fixed until stopped)';
+  }
+  return s.videoShape === 'landscape'
+    ? 'Landscape 16:9 ready'
+    : 'Portrait 9:16 · turn iPhone sideways to record landscape 16:9';
+}
+
 function formatSettings(s: CaptureSettings): string {
-  return `${s.width}×${s.height} · ${Math.round(s.fps)} fps · ${s.codec.toUpperCase()}`;
+  const lens = s.lens ? `${LENS_LABELS[s.lens]} · ` : '';
+  const fov = s.fieldOfView ? ` · ${Math.round(s.fieldOfView)}° FOV` : '';
+  return `${lens}${s.width}×${s.height} · ${Math.round(s.fps)} fps · ${s.codec.toUpperCase()}${fov}`;
 }
 
 function formatElapsed(ms: number): string {
@@ -827,6 +938,42 @@ const styles = StyleSheet.create({
     minWidth: 220,
     alignItems: 'center',
     marginBottom: 10,
+  },
+  lensRow: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  lensChip: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    marginHorizontal: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0,0,0,0.55)',
+  },
+  lensChipSelected: {
+    backgroundColor: 'rgba(0,0,0,0.75)',
+    borderWidth: 1,
+    borderColor: '#ffd60a',
+  },
+  lensChipBlocked: {
+    opacity: 0.45,
+  },
+  lensText: {
+    color: '#fff',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  lensTextSelected: {
+    color: '#ffd60a',
+  },
+  lensNote: {
+    color: '#fff',
+    fontSize: 12,
+    marginLeft: 6,
   },
   replayRow: {
     flexDirection: 'row',

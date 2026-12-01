@@ -827,6 +827,99 @@ test("Tripod's own copy is deleted only after Photos is confirmed to have the vi
   check(!ReplayAvailability.shouldDeleteLocalCopy(notInPhotos, photosAssetConfirmed: true), "deleted a copy Photos never had")
 }
 
+// MARK: - Lenses (Task 7A)
+
+let bothLenses: [CameraLens] = [.ultraWide, .wide]
+
+func blockedCode(_ decision: LensSwitchDecision) -> String? {
+  if case .blocked(let code, _) = decision { return code }
+  return nil
+}
+
+test("lens switching is allowed only when nothing is captured or exported") {
+  let idle = LensSwitchConditions()
+  check(CameraLensPolicy.decide(target: .ultraWide, current: .wide, available: bothLenses, conditions: idle) == .allowed, "idle switch refused")
+  check(CameraLensPolicy.decide(target: .wide, current: .wide, available: bothLenses, conditions: idle) == .unchanged, "same lens not a no-op")
+
+  var recording = idle
+  recording.isRecording = true
+  var buffering = idle
+  buffering.isBuffering = true
+  var exporting = idle
+  exporting.replayJobsPending = 2
+  for (name, conditions) in [("recording", recording), ("buffering", buffering), ("exporting", exporting)] {
+    let decision = CameraLensPolicy.decide(target: .ultraWide, current: .wide, available: bothLenses, conditions: conditions)
+    check(blockedCode(decision) == "ERR_LENS_BUSY", "\(name): \(decision)")
+    if case .blocked(_, let message) = decision {
+      check(message.contains("switching lenses") || message.contains("switch lenses"), "\(name) message not clear: \(message)")
+    }
+  }
+  // Even choosing the lens already in use reports why nothing can change while busy.
+  check(blockedCode(CameraLensPolicy.decide(target: .wide, current: .wide, available: bothLenses, conditions: buffering)) == "ERR_LENS_BUSY",
+        "busy state not reported for the current lens")
+}
+
+test("0.5× is refused on an iPhone without an ultra-wide camera") {
+  let decision = CameraLensPolicy.decide(target: .ultraWide, current: .wide, available: [.wide], conditions: LensSwitchConditions())
+  check(blockedCode(decision) == "ERR_LENS_UNAVAILABLE", "decision \(decision)")
+}
+
+test("start lens: default 1×, remembered choice when available, safe fallbacks") {
+  check(CameraLensPolicy.resolve(saved: nil, available: bothLenses) == .wide, "default not 1×")
+  check(CameraLensPolicy.resolve(saved: "ultraWide", available: bothLenses) == .ultraWide, "saved 0.5× ignored")
+  check(CameraLensPolicy.resolve(saved: "ultraWide", available: [.wide]) == .wide, "missing ultra-wide not handled")
+  check(CameraLensPolicy.resolve(saved: "telephoto", available: bothLenses) == .wide, "unknown value not handled")
+  check(CameraLensPolicy.resolve(saved: nil, available: []) == .wide, "no lenses listed")
+  check(CameraLens.ultraWide.label == "0.5×" && CameraLens.wide.label == "1×", "labels")
+}
+
+test("the preferred lens survives a restart") {
+  let suite = "tripod-tests-\(UUID().uuidString)"
+  guard let defaults = UserDefaults(suiteName: suite) else {
+    check(false, "no test defaults")
+    return
+  }
+  LensPreferenceStore(defaults: defaults).save(.ultraWide)
+  let afterRestart = LensPreferenceStore(defaults: defaults)
+  check(afterRestart.saved == "ultraWide", "saved \(String(describing: afterRestart.saved))")
+  check(CameraLensPolicy.resolve(saved: afterRestart.saved, available: bothLenses) == .ultraWide, "not restored")
+  defaults.removePersistentDomain(forName: suite)
+}
+
+// MARK: - Recording orientation (Task 7B)
+
+test("gravity maps to how the phone is held") {
+  check(DeviceOrientation.fromGravity(x: 0, y: -1, previous: .landscapeLeft) == .portrait, "upright")
+  check(DeviceOrientation.fromGravity(x: 0, y: 1, previous: .portrait) == .portraitUpsideDown, "upside down")
+  check(DeviceOrientation.fromGravity(x: -1, y: 0, previous: .portrait) == .landscapeLeft, "top pointing left")
+  check(DeviceOrientation.fromGravity(x: 1, y: 0, previous: .portrait) == .landscapeRight, "top pointing right")
+  check(DeviceOrientation.fromGravity(x: -0.9, y: -0.3, previous: .portrait) == .landscapeLeft, "tilted sideways")
+}
+
+test("flat or ambiguous readings keep the previous orientation") {
+  check(DeviceOrientation.fromGravity(x: 0.05, y: -0.1, previous: .landscapeRight) == .landscapeRight, "flat on a table")
+  check(DeviceOrientation.fromGravity(x: -0.4, y: -0.4, previous: .portrait) == .portrait, "45° tilt")
+}
+
+test("sideways phones record landscape 16:9, upright phones portrait 9:16, sizes never stretched") {
+  let cases: [(DeviceOrientation, Double, Int, Int, String)] = [
+    (.landscapeLeft, 0, 1920, 1080, "landscape"),
+    (.landscapeRight, 180, 1920, 1080, "landscape"),
+    (.portrait, 90, 1080, 1920, "portrait"),
+    (.portraitUpsideDown, 270, 1080, 1920, "portrait"),
+  ]
+  for (orientation, angle, width, height, shape) in cases {
+    check(orientation.rotationAngle == angle, "\(orientation) angle \(orientation.rotationAngle)")
+    let size = DeviceOrientation.displaySize(sensorWidth: 1920, sensorHeight: 1080, rotationAngle: orientation.rotationAngle)
+    check(size.width == width && size.height == height, "\(orientation) size \(size)")
+    check(orientation.videoShape == shape, "\(orientation) shape \(orientation.videoShape)")
+    // Rotation never changes the pixel count (no crop) or the aspect ratio (no stretch).
+    check(size.width * size.height == 1920 * 1080, "\(orientation) pixel count changed")
+  }
+  let wide = DeviceOrientation.displaySize(sensorWidth: 1280, sensorHeight: 720, rotationAngle: 0)
+  check(Double(wide.width) / Double(wide.height) == 16.0 / 9.0, "720p landscape not 16:9")
+}
+
 print("\(checks - failures)/\(checks) checks passed")
 if failures > 0 {
   exit(1)

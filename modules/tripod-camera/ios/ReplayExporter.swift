@@ -57,6 +57,10 @@ final class ReplaySaver: @unchecked Sendable {
     self.buffer = buffer
   }
 
+  /// Exports (Save Replay, Instant Replay, Photos retries) queued or running. Lens switching
+  /// waits until this is 0.
+  var pendingJobs: Int { jobs.pendingCount }
+
   /// Saves the previous `seconds` of footage to Documents/Replays, then adds it to Photos.
   /// `progress("savingToPhotos")` is reported once the export is verified. Completes (on a
   /// background thread) with the clip's metadata plus the Photos outcome (`savedToPhotos`,

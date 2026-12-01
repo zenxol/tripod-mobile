@@ -9,12 +9,36 @@ import CoreMedia
  recording or interruption handling.
  */
 enum CaptureConfiguration {
-  /// Camera used for preview and recording. Future: ultra-wide (`.builtInUltraWideCamera`) for more court.
-  static let deviceType: AVCaptureDevice.DeviceType = .builtInWideAngleCamera
+  /// Rear cameras only.
   static let devicePosition: AVCaptureDevice.Position = .back
 
-  /// Rotation applied to the preview and the recording (90 = portrait). Future: landscape support.
-  static let rotationAngle: CGFloat = 90
+  /// The physical camera behind each lens choice (0.5× is the ultra-wide camera, not zoom).
+  static func deviceType(for lens: CameraLens) -> AVCaptureDevice.DeviceType {
+    switch lens {
+    case .ultraWide: return .builtInUltraWideCamera
+    case .wide: return .builtInWideAngleCamera
+    }
+  }
+
+  /// Rear lenses this iPhone actually has, found with a discovery session.
+  static func availableLenses() -> [CameraLens] {
+    let discovery = AVCaptureDevice.DiscoverySession(
+      deviceTypes: CameraLens.allCases.map(deviceType(for:)), mediaType: .video, position: devicePosition)
+    let types = Set(discovery.devices.map(\.deviceType))
+    return CameraLens.allCases.filter { types.contains(deviceType(for: $0)) }
+  }
+
+  /// The physical camera for a lens, or nil if this iPhone doesn't have it.
+  static func device(for lens: CameraLens) -> AVCaptureDevice? {
+    AVCaptureDevice.DiscoverySession(
+      deviceTypes: [deviceType(for: lens)], mediaType: .video, position: devicePosition
+    ).devices.first
+  }
+
+  /// Preview rotation. Tripod's interface is portrait-only, so the preview always uses 90° and
+  /// looks right on screen however the phone is held. Recordings instead use the rotation of the
+  /// physical orientation at start (`DeviceOrientation.rotationAngle`, Task 7B).
+  static let previewRotationAngle: CGFloat = 90
 
   /// Tried in order; the first one the camera supports wins.
   static let targets: [CaptureTarget] = [
@@ -27,14 +51,26 @@ enum CaptureConfiguration {
   /// Frame rate used while the phone reports serious/critical thermal pressure.
   static let reducedFps: Double = 30
 
-  /// Applies `rotationAngle` to a preview or recording connection, so both always match.
-  static func applyRotation(to connection: AVCaptureConnection) {
+  /// The preview layer's connection (portrait interface).
+  static func applyPreviewRotation(to connection: AVCaptureConnection) {
+    applyRotation(previewRotationAngle, to: connection)
+  }
+
+  /// Rotation metadata for a connection: 0 (sensor landscape, top of phone pointing left), 90
+  /// (portrait), 180 (landscape, top pointing right) or 270 (upside down). No pixels are rotated
+  /// for the movie output; it is stored as the file's orientation.
+  static func applyRotation(_ angle: CGFloat, to connection: AVCaptureConnection) {
     if #available(iOS 17.0, *) {
-      if connection.isVideoRotationAngleSupported(rotationAngle) {
-        connection.videoRotationAngle = rotationAngle
+      if connection.isVideoRotationAngleSupported(angle) {
+        connection.videoRotationAngle = angle
       }
     } else if connection.isVideoOrientationSupported {
-      connection.videoOrientation = .portrait // matches rotationAngle 90 on iOS 16
+      switch Int(angle.rounded()) {
+      case 0: connection.videoOrientation = .landscapeRight
+      case 180: connection.videoOrientation = .landscapeLeft
+      case 270: connection.videoOrientation = .portraitUpsideDown
+      default: connection.videoOrientation = .portrait
+      }
     }
   }
 
@@ -51,10 +87,10 @@ enum CaptureConfiguration {
     }
   }
 
-  /// `rotationAngle` as a track transform: players show sensor-oriented frames upright, exactly
-  /// like the preview and the movie-file recordings.
-  static var displayTransform: CGAffineTransform {
-    CGAffineTransform(rotationAngle: rotationAngle * .pi / 180)
+  /// A rotation angle as a track transform: players show the sensor-oriented frames upright,
+  /// matching the movie-file recordings made in the same orientation.
+  static func displayTransform(rotationAngle: Double) -> CGAffineTransform {
+    CGAffineTransform(rotationAngle: CGFloat(rotationAngle) * .pi / 180)
   }
 
   /// Keyframe spacing for replay-buffer segments: short enough for precise seeking and trimming
@@ -163,9 +199,18 @@ struct CaptureSettings {
   var targetFps: Double
   var codec: String
   var note: String?
+  /// The lens in use (from the active device, not the request).
+  var lens: CameraLens
+  /// Horizontal field of view of the active format, degrees (ultra-wide is roughly twice 1×).
+  var fieldOfView: Double
+  /// How the phone is held right now.
+  var deviceOrientation: DeviceOrientation
+  /// Fixed for the active recording or buffer run; nil when neither runs.
+  var recordingOrientation: DeviceOrientation?
 
   var summary: String {
-    "\(width)x\(height) @ \(Int(fps.rounded())) fps, \(codec)" + (note.map { " (\($0))" } ?? "")
+    "\(lens.label) \(width)x\(height) @ \(Int(fps.rounded())) fps, \(codec), FOV \(Int(fieldOfView.rounded()))°"
+      + (note.map { " (\($0))" } ?? "")
   }
 
   func dictionary() -> [String: Any] {
@@ -175,6 +220,12 @@ struct CaptureSettings {
       "fps": fps,
       "targetFps": targetFps,
       "codec": codec,
+      "lens": lens.rawValue,
+      "fieldOfView": (fieldOfView * 10).rounded() / 10,
+      "deviceOrientation": deviceOrientation.rawValue,
+      // What a recording made now (or the running one) looks like: "landscape" or "portrait".
+      "videoShape": (recordingOrientation ?? deviceOrientation).videoShape,
+      "orientationLocked": recordingOrientation != nil,
     ]
     if let note {
       result["note"] = note

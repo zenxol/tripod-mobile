@@ -1,7 +1,16 @@
 import { useEvent, useEventListener } from 'expo';
 import { VideoView, useVideoPlayer } from 'expo-video';
 import { useEffect, useRef, useState } from 'react';
-import { Linking, type LayoutChangeEvent, type GestureResponderEvent, Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  type GestureResponderEvent,
+  type LayoutChangeEvent,
+  Linking,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions,
+} from 'react-native';
 
 import {
   type InstantReplayClip,
@@ -22,6 +31,9 @@ type SaveState =
 /** What the viewer plays. Instant clips also carry the temporary file name used by Save to Photos. */
 export type ViewerClip = Pick<InstantReplayClip, 'uri' | 'durationSeconds' | 'frameRate'> & {
   note?: string;
+  /** Displayed size (after the file's rotation), used to frame landscape clips. */
+  width?: number;
+  height?: number;
 };
 
 type Props =
@@ -66,7 +78,12 @@ export function InstantReplayViewer(props: Props) {
   const [loadedDuration, setLoadedDuration] = useState(0);
   const [speed, setSpeed] = useState<Speed>(1);
   const [saveState, setSaveState] = useState<SaveState>({ kind: 'idle' });
+  const [fullscreen, setFullscreen] = useState(false);
   const scrubbing = useRef(false);
+  const screen = useWindowDimensions();
+  const videoWidth = clip.width ?? 0;
+  const videoHeight = clip.height ?? 0;
+  const isLandscapeClip = videoWidth > 0 && videoHeight > 0 && videoWidth > videoHeight;
   const mounted = useRef(true);
 
   useEffect(
@@ -168,7 +185,17 @@ export function InstantReplayViewer(props: Props) {
       </View>
 
       <View style={styles.videoArea}>
-        <VideoView player={player} style={StyleSheet.absoluteFill} nativeControls={false} contentFit="contain" />
+        {/* Landscape clips: a full-width 16:9 box, letterboxed above and below; never stretched
+            or cropped. Portrait clips fill the area with "contain". */}
+        {!fullscreen && (
+          <View
+            style={
+              isLandscapeClip ? [styles.landscapeBox, { aspectRatio: videoWidth / videoHeight }] : StyleSheet.absoluteFill
+            }
+          >
+            <VideoView player={player} style={StyleSheet.absoluteFill} nativeControls={false} contentFit="contain" />
+          </View>
+        )}
         {status === 'loading' && <Text style={styles.centerText}>Loading replay…</Text>}
         {status === 'error' && (
           <Text style={[styles.centerText, styles.errorText]}>
@@ -208,6 +235,7 @@ export function InstantReplayViewer(props: Props) {
             disabled={!ready}
           />
         ))}
+        <ControlButton label="Full Screen" onPress={() => setFullscreen(true)} disabled={!ready} />
       </View>
 
       {!isLibrary && <SaveStatus state={saveState} />}
@@ -260,6 +288,65 @@ export function InstantReplayViewer(props: Props) {
         >
           <Text style={styles.bigButtonText}>{isLibrary ? 'Close' : 'Return to Live'}</Text>
         </Pressable>
+      </View>
+
+      {fullscreen && (
+        <FullscreenPlayer
+          player={player}
+          landscape={isLandscapeClip}
+          screenWidth={screen.width}
+          screenHeight={screen.height}
+          isPlaying={isPlaying}
+          onPlayPause={onPlayPause}
+          onExit={() => setFullscreen(false)}
+        />
+      )}
+    </View>
+  );
+}
+
+/**
+ * Full-screen playback without changing the app's orientation (Tripod's interface stays portrait,
+ * so nothing is re-laid out and the camera underneath is untouched). A landscape clip is turned
+ * 90° to fill the screen: hold the phone sideways to watch it. "Flip" turns it the other way.
+ */
+function FullscreenPlayer({
+  player,
+  landscape,
+  screenWidth,
+  screenHeight,
+  isPlaying,
+  onPlayPause,
+  onExit,
+}: {
+  player: ReturnType<typeof useVideoPlayer>;
+  landscape: boolean;
+  screenWidth: number;
+  screenHeight: number;
+  isPlaying: boolean;
+  onPlayPause: () => void;
+  onExit: () => void;
+}) {
+  const [clockwise, setClockwise] = useState(false);
+  // The rotated box is as wide as the screen is tall, centred, then turned a quarter turn.
+  const frame = landscape
+    ? {
+        width: screenHeight,
+        height: screenWidth,
+        left: (screenWidth - screenHeight) / 2,
+        top: (screenHeight - screenWidth) / 2,
+        transform: [{ rotate: clockwise ? '90deg' : '-90deg' }],
+      }
+    : { width: screenWidth, height: screenHeight, left: 0, top: 0 };
+  return (
+    <View style={styles.fullscreen}>
+      <View style={[styles.fullscreenFrame, frame]}>
+        <VideoView player={player} style={StyleSheet.absoluteFill} nativeControls={false} contentFit="contain" />
+        <View style={styles.fullscreenControls}>
+          <ControlButton label={isPlaying ? 'Pause' : 'Play'} onPress={onPlayPause} wide />
+          {landscape && <ControlButton label="Flip" onPress={() => setClockwise((value) => !value)} />}
+          <ControlButton label="Exit Full Screen" onPress={onExit} wide />
+        </View>
       </View>
     </View>
   );
@@ -426,6 +513,30 @@ const styles = StyleSheet.create({
     backgroundColor: '#111',
     borderRadius: 8,
     overflow: 'hidden',
+  },
+  landscapeBox: {
+    width: '100%',
+    backgroundColor: '#000',
+  },
+  fullscreen: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: '#000',
+  },
+  fullscreenFrame: {
+    position: 'absolute',
+    backgroundColor: '#000',
+  },
+  fullscreenControls: {
+    position: 'absolute',
+    bottom: 12,
+    left: 0,
+    right: 0,
+    flexDirection: 'row',
+    justifyContent: 'center',
   },
   centerText: {
     color: '#fff',

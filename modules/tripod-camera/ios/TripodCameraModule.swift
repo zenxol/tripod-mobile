@@ -111,6 +111,27 @@ public final class TripodCameraModule: Module {
       ReplaySaver.shared.discardInstantReplay(fileName: fileName)
     }
 
+    // MARK: Lenses (Task 7A)
+
+    /// { available: ["ultraWide"?, "wide"], current?, preferred }.
+    AsyncFunction("getCameraLenses") { (promise: Promise) in
+      CameraSessionController.shared.lensInfo { info in
+        promise.resolve(info)
+      }
+    }
+
+    /// Switches to the physical "ultraWide" (0.5×) or "wide" (1×) camera. Rejects with
+    /// ERR_LENS_BUSY while recording, buffering or exporting, ERR_LENS_UNAVAILABLE, ...
+    AsyncFunction("setCameraLens") { (lens: String, promise: Promise) in
+      guard let target = CameraLens(rawValue: lens) else {
+        promise.reject("ERR_LENS_UNAVAILABLE", "Unknown lens \(lens).")
+        return
+      }
+      CameraSessionController.shared.switchLens(target) { result in
+        Self.settle(promise, result)
+      }
+    }
+
     // MARK: My Replays (Task 6)
 
     /// Photos read access for My Replays: "full" | "limited" | "denied" | "restricted" | "notDetermined".

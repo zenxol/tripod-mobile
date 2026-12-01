@@ -99,6 +99,14 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
 
   // Capture settings (session queue only).
   private var videoDevice: AVCaptureDevice?
+  private var videoInput: AVCaptureDeviceInput?
+  /// The lens in use (nil until the session is configured).
+  private var lens: CameraLens?
+  private let lensPreference = LensPreferenceStore()
+  /// How the phone is held (gravity), while the camera runs.
+  private let orientationMonitor = OrientationMonitor()
+  /// Orientation fixed for the current recording or buffer run (nil when neither is active).
+  private var recordingOrientation: DeviceOrientation?
   private var formatSelection: FormatSelection?
   private var codecName = "default"
   private var setupNote: String?
@@ -271,7 +279,14 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
       Self.log.info("Recording \(fileName, privacy: .public) with \(settingsSummary, privacy: .public)")
       active = ActiveRecording(
         fileName: fileName, tempURL: tempURL, finalURL: finalURL, startCompletion: completion)
+      // Orientation fixed for the whole file: landscape if the phone is sideways now, else portrait.
+      let orientation = orientationMonitor.current
+      recordingOrientation = orientation
+      if let connection = movieOutput.connection(with: .video) {
+        CaptureConfiguration.applyRotation(CGFloat(orientation.rotationAngle), to: connection)
+      }
       movieOutput.startRecording(to: tempURL, recordingDelegate: self)
+      emitRunningIfLive()
     }
   }
 
@@ -331,7 +346,9 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
           if case .failure = result, bufferMode == .on {
             detachBufferOutput()
             bufferMode = .off
+            recordingOrientation = nil
           }
+          emitRunningIfLive() // the orientation hint now shows the locked (or unlocked) state
           completion(result)
         }
       }
@@ -344,6 +361,103 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
     queue.async { [self] in
       stopBufferInternal { status in completion(.success(status)) }
     }
+  }
+
+  // MARK: - Lens API (Task 7A)
+
+  /// { available: ["ultraWide", "wide"], current: lens in use or nil, preferred: remembered lens }.
+  func lensInfo(_ completion: @escaping ([String: Any]) -> Void) {
+    queue.async { [self] in
+      let available = CaptureConfiguration.availableLenses()
+      var info: [String: Any] = [
+        "available": available.map(\.rawValue),
+        "preferred": CameraLensPolicy.resolve(saved: lensPreference.saved, available: available).rawValue,
+      ]
+      if let lens {
+        info["current"] = lens.rawValue
+      }
+      completion(info)
+    }
+  }
+
+  /// Switches between the physical 1× and 0.5× cameras, only while nothing is being recorded,
+  /// buffered or exported (the session is reconfigured, which would cut capture). Buffered
+  /// segments are left untouched. Completes with the new capture settings; the preview gets a
+  /// `running` event with them too. The choice is remembered across launches.
+  func switchLens(_ target: CameraLens, completion: @escaping RecordingCompletion) {
+    queue.async { [self] in
+      let available = CaptureConfiguration.availableLenses()
+      let conditions = LensSwitchConditions(
+        isRecording: active != nil,
+        isBuffering: bufferMode != .off,
+        replayJobsPending: ReplaySaver.shared.pendingJobs)
+      switch CameraLensPolicy.decide(target: target, current: lens, available: available, conditions: conditions) {
+      case .blocked(let code, let message):
+        return completion(.failure(RecordingError(code: code, message: message)))
+      case .unchanged:
+        lensPreference.save(target)
+        return completion(.success(makeSettings()?.dictionary() ?? ["lens": target.rawValue]))
+      case .allowed:
+        break
+      }
+
+      lensPreference.save(target)
+      // Camera not set up yet: the preference is applied when it starts.
+      guard isConfigured, let oldInput = videoInput else {
+        return completion(.success(["lens": target.rawValue]))
+      }
+      guard let device = CaptureConfiguration.device(for: target) else {
+        return completion(.failure(RecordingError(
+          code: "ERR_LENS_UNAVAILABLE", message: "The \(target.label) camera isn't available.")))
+      }
+
+      do {
+        try replaceInput(oldInput, with: device, lens: target)
+      } catch {
+        let message = (error as? RecordingError)?.message ?? error.localizedDescription
+        Self.log.error("Lens switch to \(target.label, privacy: .public) failed: \(message, privacy: .public)")
+        if session.isRunning && !session.isInterrupted {
+          emit(.running, nil) // still on the previous lens
+        }
+        return completion(.failure(RecordingError(code: "ERR_LENS_SWITCH_FAILED", message: message)))
+      }
+
+      enforceCaptureSettings()
+      let settings = makeSettings()
+      Self.log.info("Switched to \(target.label, privacy: .public): \(settings?.summary ?? "unknown", privacy: .public)")
+      if session.isRunning && !session.isInterrupted {
+        // Preview views re-apply their rotation on this event.
+        emit(.running, nil)
+      }
+      completion(.success(settings?.dictionary() ?? ["lens": target.rawValue]))
+    }
+  }
+
+  /// Swaps the camera input inside one configuration transaction, keeping the outputs. If the new
+  /// camera can't be added, the old one is put back and the error thrown.
+  private func replaceInput(_ oldInput: AVCaptureDeviceInput, with device: AVCaptureDevice, lens target: CameraLens) throws {
+    let newInput = try AVCaptureDeviceInput(device: device)
+    session.beginConfiguration()
+    defer { session.commitConfiguration() }
+
+    session.removeInput(oldInput)
+    guard session.canAddInput(newInput) else {
+      if session.canAddInput(oldInput) {
+        session.addInput(oldInput)
+      }
+      throw RecordingError(code: "ERR_LENS_SWITCH_FAILED", message: "The \(target.label) camera couldn't be connected.")
+    }
+    session.addInput(newInput)
+    videoInput = newInput
+    videoDevice = device
+    lens = target
+
+    applyBestFormat(to: device)
+    // The output connections are rebuilt for the new input: re-apply codec and rotation.
+    if session.outputs.contains(movieOutput) {
+      configureMovieConnection()
+    }
+    observePressure(of: device)
   }
 
   // MARK: - AVCaptureFileOutputRecordingDelegate (called on an AVFoundation thread)
@@ -409,6 +523,15 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
     emit(.starting, nil)
     session.startRunning() // blocking; this is why we are on `queue`
     if session.isRunning {
+      orientationMonitor.start { [weak self] _ in
+        guard let self else { return }
+        // Update the on-screen landscape/portrait hint; running recordings are unaffected.
+        self.queue.async {
+          if self.session.isRunning && !self.session.isInterrupted {
+            self.emit(.running, nil)
+          }
+        }
+      }
       enforceCaptureSettings()
       Self.log.info("Camera running: \(self.makeSettings()?.summary ?? "unknown", privacy: .public)")
       emit(.running, nil)
@@ -437,6 +560,7 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
     }
     if session.isRunning {
       session.stopRunning()
+      orientationMonitor.stop()
       Self.log.info("Camera stopped")
     }
   }
@@ -445,17 +569,21 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
     session.beginConfiguration()
     defer { session.commitConfiguration() }
 
-    guard let device = AVCaptureDevice.default(
-      CaptureConfiguration.deviceType, for: .video, position: CaptureConfiguration.devicePosition)
-    else {
+    // The remembered lens if this iPhone has it, else 1×.
+    let available = CaptureConfiguration.availableLenses()
+    let preferred = CameraLensPolicy.resolve(saved: lensPreference.saved, available: available)
+    guard let found = Self.device(preferring: preferred, available: available) else {
       throw CameraSetupError.noRearCamera
     }
+    let (device, chosenLens) = found
     let input = try AVCaptureDeviceInput(device: device)
     guard session.canAddInput(input) else {
       throw CameraSetupError.cannotAddInput
     }
     session.addInput(input)
     videoDevice = device
+    videoInput = input
+    lens = chosenLens
 
     // Recording is optional: if the output can't be added, the preview still works and
     // startRecording() reports ERR_RECORDING_UNAVAILABLE.
@@ -467,9 +595,23 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
       Self.log.error("Movie file output could not be added; recording disabled")
     }
 
-    // The format is set after the input is added (adding an input resets frame durations).
-    // Setting activeFormat switches the session preset to .inputPriority, so the preview
-    // and the recording both use exactly this format.
+    applyBestFormat(to: device)
+
+    // Codec and connection settings depend on the active format, so they come last.
+    if isMovieOutputReady {
+      configureMovieConnection()
+    }
+
+    observePressure(of: device)
+  }
+
+  /// Picks and applies the best format and locked frame rate for this camera (1080p60 when
+  /// supported). Call inside begin/commitConfiguration, after the device's input was added
+  /// (adding an input resets frame durations). Setting activeFormat switches the session preset
+  /// to .inputPriority, so the preview and the recording both use exactly this format.
+  private func applyBestFormat(to device: AVCaptureDevice) {
+    formatSelection = nil
+    isThermallyThrottled = false
     if let selection = CaptureConfiguration.selectFormat(for: device) {
       do {
         try device.lockForConfiguration()
@@ -486,20 +628,30 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
       setupNote = "No supported 1080p or 720p format; using the default camera format."
       if session.canSetSessionPreset(.high) { session.sessionPreset = .high }
     }
-
-    // Codec and connection settings depend on the active format, so they come last.
-    if isMovieOutputReady {
-      configureMovieConnection()
+    if let note = setupNote {
+      Self.log.notice("Capture fallback (\(self.lens?.label ?? "?", privacy: .public)): \(note, privacy: .public)")
     }
+  }
 
+  private func observePressure(of device: AVCaptureDevice) {
+    pressureObservation?.invalidate()
     pressureObservation = device.observe(\.systemPressureState, options: [.new]) { [weak self] device, _ in
       let level = device.systemPressureState.level
       self?.queue.async { self?.handleSystemPressure(level) }
     }
+  }
 
-    if let note = setupNote {
-      Self.log.notice("Capture fallback: \(note, privacy: .public)")
+  /// The camera for `preferred`, falling back to any other available lens.
+  private static func device(
+    preferring preferred: CameraLens, available: [CameraLens]
+  ) -> (AVCaptureDevice, CameraLens)? {
+    let order = [preferred] + available.filter { $0 != preferred } + [CameraLens.defaultLens]
+    for lens in order {
+      if let device = CaptureConfiguration.device(for: lens) {
+        return (device, lens)
+      }
     }
+    return nil
   }
 
   /// Codec, stabilization and rotation for the movie output's connection. Runs at setup and
@@ -516,7 +668,8 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
     if connection.isVideoStabilizationSupported {
       connection.preferredVideoStabilizationMode = .off
     }
-    CaptureConfiguration.applyRotation(to: connection)
+    // startRecording() sets the orientation at the moment recording starts; this is a default.
+    CaptureConfiguration.applyRotation(CGFloat(orientationMonitor.current.rotationAngle), to: connection)
   }
 
   // MARK: - Rolling buffer (session queue only)
@@ -622,18 +775,23 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
     // Unknown bitrate: assume a generous 30 Mbit/s for the free-space check.
     let bytesPerSecond = (bitRate?.doubleValue ?? 30_000_000) / 8
 
-    // Frames arrive in sensor orientation; the display size is rotated like the recordings.
-    let rotated = Int(CaptureConfiguration.rotationAngle) % 180 != 0
+    // Frames arrive in sensor orientation. The orientation the phone is held in now is fixed for
+    // the whole run and stored in every segment as a transform (no pixel rotation), so all
+    // segments of a run have the same orientation and size.
+    let orientation = orientationMonitor.current
+    recordingOrientation = orientation
+    let display = DeviceOrientation.displaySize(
+      sensorWidth: Int(dimensions.width), sensorHeight: Int(dimensions.height), rotationAngle: orientation.rotationAngle)
     let config = BufferConfiguration(
       videoSettingsCandidates: candidates,
-      transform: CaptureConfiguration.displayTransform,
+      transform: CaptureConfiguration.displayTransform(rotationAngle: orientation.rotationAngle),
       codec: CaptureConfiguration.codecName(codec),
-      displayWidth: Int(rotated ? dimensions.height : dimensions.width),
-      displayHeight: Int(rotated ? dimensions.width : dimensions.height),
+      displayWidth: display.width,
+      displayHeight: display.height,
       fps: fps,
       clock: session.synchronizationClock ?? CMClockGetHostTimeClock(),
       estimatedBytesPerSecond: bytesPerSecond)
-    Self.log.info("Buffer config: \(config.codec, privacy: .public) \(Int(dimensions.width))x\(Int(dimensions.height)) @ \(fps) fps, ~\(Int(bytesPerSecond * 8 / 1_000_000)) Mbit/s, recommended settings: \(recommended != nil)")
+    Self.log.info("Buffer config: \(config.codec, privacy: .public) \(display.width)x\(display.height) (\(orientation.rawValue, privacy: .public)) @ \(fps) fps, ~\(Int(bytesPerSecond * 8 / 1_000_000)) Mbit/s, recommended settings: \(recommended != nil)")
     return config
   }
 
@@ -656,6 +814,8 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
         queue.async { [self] in
           detachBufferOutput()
           bufferMode = .off
+          recordingOrientation = nil
+          emitRunningIfLive()
           let completions = bufferStopCompletions
           bufferStopCompletions = []
           completions.forEach { $0(status) }
@@ -720,6 +880,8 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
       return
     }
     active = nil
+    recordingOrientation = nil
+    emitRunningIfLive()
     // The camera may have been closed while this file was finishing.
     defer { stopIfUnused() }
 
@@ -799,6 +961,13 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
     }
   }
 
+  /// Re-sends `running` (with fresh settings) if the camera is live. Session queue only.
+  private func emitRunningIfLive() {
+    if session.isRunning && !session.isInterrupted {
+      emit(.running, nil)
+    }
+  }
+
   private func emit(_ state: CameraState, _ message: String?) {
     let event = payload(state, message)
     clients.values.forEach { $0(event) }
@@ -830,7 +999,11 @@ final class CameraSessionController: NSObject, AVCaptureFileOutputRecordingDeleg
       fps: fps,
       targetFps: formatSelection?.target.fps ?? fps,
       codec: codecName,
-      note: notes.isEmpty ? nil : notes.joined(separator: " "))
+      note: notes.isEmpty ? nil : notes.joined(separator: " "),
+      lens: lens ?? .wide,
+      fieldOfView: Double(device.activeFormat.videoFieldOfView),
+      deviceOrientation: orientationMonitor.current,
+      recordingOrientation: recordingOrientation)
   }
 
   // MARK: - Helpers

@@ -223,6 +223,8 @@ export function ReplayLibraryScreen({ onClose, cameraRunning }: Props) {
             uri: open.prepared.uri,
             durationSeconds: open.prepared.durationSeconds,
             frameRate: open.prepared.frameRate,
+            width: open.prepared.width,
+            height: open.prepared.height,
           }}
           onShare={() => void shareFile(open.replay, open.prepared.uri)}
           onClose={closeViewer}

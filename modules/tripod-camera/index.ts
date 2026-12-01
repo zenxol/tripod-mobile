@@ -19,6 +19,33 @@ export type CaptureSettings = {
   codec: string;
   /** Explains any fallback (e.g. 60 fps unsupported) or thermal frame-rate reduction. */
   note?: string;
+  /** The physical camera in use. */
+  lens: CameraLens;
+  /** Horizontal field of view of the active format, degrees. */
+  fieldOfView: number;
+  /** How the phone is held right now (from gravity; works with orientation lock on). */
+  deviceOrientation: 'portrait' | 'portraitUpsideDown' | 'landscapeLeft' | 'landscapeRight';
+  /**
+   * Shape of a recording made now, or of the running one: "landscape" (16:9, phone sideways) or
+   * "portrait" (9:16, phone upright).
+   */
+  videoShape: 'landscape' | 'portrait';
+  /** A recording or buffer run is active, so its orientation is fixed until it stops. */
+  orientationLocked: boolean;
+};
+
+/** Physical rear cameras: "ultraWide" is 0.5× (the ultra-wide lens itself, not zoom), "wide" is 1×. */
+export type CameraLens = 'ultraWide' | 'wide';
+
+export const LENS_LABELS: Record<CameraLens, string> = { ultraWide: '0.5×', wide: '1×' };
+
+export type CameraLensInfo = {
+  /** Lenses this iPhone has (0.5× is missing on models without an ultra-wide camera). */
+  available: CameraLens[];
+  /** In use right now; absent until the camera has started. */
+  current?: CameraLens;
+  /** Remembered choice, used when the camera starts. */
+  preferred: CameraLens;
 };
 
 export type CameraStateChangeEvent = {
@@ -277,6 +304,8 @@ declare class TripodCameraNativeModule extends NativeModule<TripodCameraEvents> 
   prepareInstantReplay(seconds: number): Promise<InstantReplayClip>;
   saveInstantReplay(fileName: string, requestId: string): Promise<InstantReplaySaveResult>;
   discardInstantReplay(fileName: string): Promise<void>;
+  getCameraLenses(): Promise<CameraLensInfo>;
+  setCameraLens(lens: CameraLens): Promise<Partial<CaptureSettings>>;
   getLibraryPermission(): Promise<LibraryPermission>;
   requestLibraryPermission(): Promise<LibraryPermission>;
   listLibrary(): Promise<LibraryReplay[]>;
@@ -426,12 +455,27 @@ export async function saveReplayToPhotos(fileName: string): Promise<ReplayPhotos
   return CameraModule.saveReplayToPhotos(fileName);
 }
 
-// MARK: My Replays
-
 function requireModule(): TripodCameraNativeModule {
   if (!CameraModule) throw unavailable();
   return CameraModule;
 }
+
+// MARK: Lenses
+
+export async function getCameraLenses(): Promise<CameraLensInfo> {
+  return CameraModule ? CameraModule.getCameraLenses() : { available: [], preferred: 'wide' };
+}
+
+/**
+ * Switches the physical camera (remembered across launches). Only while nothing is being
+ * recorded, buffered or exported: rejects with ERR_LENS_BUSY (message says what to stop),
+ * ERR_LENS_UNAVAILABLE or ERR_LENS_SWITCH_FAILED. Resolves with the new capture settings.
+ */
+export async function setCameraLens(lens: CameraLens): Promise<Partial<CaptureSettings>> {
+  return requireModule().setCameraLens(lens);
+}
+
+// MARK: My Replays
 
 export async function getLibraryPermission(): Promise<LibraryPermission> {
   return CameraModule ? CameraModule.getLibraryPermission() : 'denied';
