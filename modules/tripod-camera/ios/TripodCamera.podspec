@@ -16,7 +16,8 @@ Pod::Spec.new do |s|
   s.dependency 'ExpoModulesCore'
   # Photos: add-only saving of finished replays (no entitlement needed).
   # CoreMotion: how the phone is held, for landscape/portrait recording (no permission needed).
-  s.frameworks = 'AVFoundation', 'Photos', 'CoreMotion'
+  # AVKit: AVCaptureEventInteraction (hardware capture buttons, iOS 17.2+).
+  s.frameworks = 'AVFoundation', 'Photos', 'CoreMotion', 'AVKit'
 
   s.source_files = '**/*.{h,m,swift}'
   s.pod_target_xcconfig = {

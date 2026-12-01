@@ -73,6 +73,8 @@ A local Expo module (Expo Modules API, Swift). Expo autolinking picks up every f
 | `ios/TripodCameraView.swift` | `ExpoView` hosting an `AVCaptureVideoPreviewLayer`; attaches to the shared session while on screen and keeps the screen awake |
 | `ios/CameraSessionController.swift` | The app's single camera (`CameraSessionController.shared`): one `AVCaptureSession` (rear wide camera) plus an `AVCaptureMovieFileOutput`, all on a private serial queue |
 | `ios/CaptureConfiguration.swift` | Capture quality policy: lens discovery (0.5×/1×), rotation, format/frame-rate targets and fallbacks, codec preference |
+| `ios/HardwareTriggerPolicy.swift` | Pure duplicate-press filter for the hardware replay button (unit-tested) |
+| `ios/HardwareReplayTrigger.swift` | Hardware capture-button press → existing Save Replay, events to JS |
 | `ios/CaptureOrientation.swift` | Pure orientation rules: gravity → orientation, rotation angle, recorded size (unit-tested) |
 | `ios/OrientationMonitor.swift` | CoreMotion gravity monitor (how the phone is held), runs while the camera runs |
 | `ios/CameraLensPolicy.swift` | Pure lens rules: when switching is allowed, start lens, remembered preference (unit-tested) |
@@ -117,6 +119,13 @@ Camera frames go directly from the session to the preview layer and the movie fi
 - **What goes to Photos:** only `replay_*.mp4` files directly in `Documents/Replays`. Buffer segments and partial exports are rejected by `PhotosSaveCoordinator.isEligible`. Photos gets a copy. Since Task 6, Tripod deletes its own copy once Photos confirms the save; it keeps the copy only when the Photos step failed or was denied.
 - **No duplicates:** add-only access can't look into the library, so `Library/Application Support/Tripod/photos-saved.json` records each replay added. A retry of a recorded replay adds nothing, and a second save of the same file while one is running is refused.
 - **Failures:** if permission is denied or restricted, or Photos rejects the file, the replay stays in Files. The result has `savedToPhotos: false` plus `photosErrorCode`/`photosErrorMessage`, and the error banner is tappable to retry (or to open Settings when denied) via `saveReplayToPhotos(fileName)`.
+
+**Hardware replay button (Task 8A; `HardwareReplayTrigger.swift`, `HardwareTriggerPolicy.swift`):**
+- **API:** Apple's `AVCaptureEventInteraction` (AVKit, iOS 17.2+) on the camera view. Per Apple's docs it delivers hardware capture-button events only to apps actively using the camera. While enabled it overrides the buttons' normal behavior (the volume doesn't change); with `isEnabled = false`, iOS behavior returns. The docs don't say which physical button is "primary" or "secondary", or whether Bluetooth remotes trigger it, so both handlers trigger, and the indicator shows which one fired. Whether a Bluetooth Volume Down clicker is delivered can only be confirmed on a device.
+- **Trigger:** on the `.began` phase (press down) it calls the existing `ReplaySaver.save`, which reads the endpoint from the capture clock first. There's no separate export path. The length is the one selected in the UI (`hardwareReplaySeconds` view prop).
+- **Duplicates:** `PressDebouncer` accepts one press per 1.5 s. Repeat events (press/release pairs, holding, double reports) are ignored and shown as ignored. Ignored repeats don't extend the window.
+- **When on:** only while the replay buffer is running on the live camera screen (`hardwareReplayEnabled`). Watching a replay, browsing My Replays, recording, or stopping the buffer gives the volume buttons back to iOS.
+- **UI:** "Volume button / clicker saves the last N s" while enabled. A highlighted "Button press detected (primary/secondary)…" message appears on each press, and the usual Exporting / Saving to Photos / Saved banners follow (event `onHardwareReplay`).
 
 **Lenses: 0.5× ultra-wide and 1× (Task 7A; `CameraLensPolicy.swift`, `getCameraLenses()`, `setCameraLens(lens)`):**
 - **Discovery:** `AVCaptureDevice.DiscoverySession` for `.builtInUltraWideCamera` and `.builtInWideAngleCamera` on the back. 0.5× is the physical ultra-wide camera, never a zoom factor. On iPhones without one, the selector is hidden.

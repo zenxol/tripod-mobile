@@ -9,7 +9,8 @@ public final class TripodCameraModule: Module {
     /// low storage or failure. Payload has `ok: true` + metadata, or `ok: false` + code/message.
     /// `onBufferStatus`: replay buffer diagnostics, sent on every state change and finished segment.
     /// `onReplayProgress`: { requestId, stage } while a Save Replay runs ("savingToPhotos").
-    Events("onRecordingFinished", "onBufferStatus", "onReplayProgress")
+    /// `onHardwareReplay`: a hardware capture button press (Task 8A) and its Save Replay progress.
+    Events("onRecordingFinished", "onBufferStatus", "onReplayProgress", "onHardwareReplay")
 
     OnCreate {
       CameraSessionController.shared.setRecordingFinishedHandler { [weak self] event in
@@ -18,6 +19,17 @@ public final class TripodCameraModule: Module {
       CameraSessionController.shared.buffer.setStatusHandler { [weak self] status in
         self?.sendEvent("onBufferStatus", status.mapValues { $0 as Any? })
       }
+      HardwareReplayTrigger.shared.setEventHandler { [weak self] event in
+        self?.sendEvent("onHardwareReplay", event.mapValues { $0 as Any? })
+      }
+    }
+
+    /// True when this iOS version has AVCaptureEventInteraction (iOS 17.2+).
+    AsyncFunction("isHardwareButtonSupported") { () -> Bool in
+      if #available(iOS 17.2, *) {
+        return true
+      }
+      return false
     }
 
     /// "granted" | "denied" | "undetermined"
@@ -198,6 +210,16 @@ public final class TripodCameraModule: Module {
 
       Prop("active", true) { (view: TripodCameraView, active: Bool) in
         view.setActive(active)
+      }
+
+      /// Hardware capture buttons (volume buttons, compatible remotes) trigger Save Replay.
+      Prop("hardwareReplayEnabled", false) { (view: TripodCameraView, enabled: Bool) in
+        view.setHardwareReplayEnabled(enabled)
+      }
+
+      /// Replay length a hardware press saves, seconds.
+      Prop("hardwareReplaySeconds", 20.0) { (view: TripodCameraView, seconds: Double) in
+        view.setHardwareReplaySeconds(seconds)
       }
     }
   }

@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import ExpoModulesCore
 import UIKit
 
@@ -18,6 +19,12 @@ final class TripodCameraView: ExpoView {
   private let previewLayer = AVCaptureVideoPreviewLayer()
   private var isActive = true
   private var isAttached = false
+
+  // Hardware replay button (Task 8A). The interaction is typed as UIInteraction because
+  // AVCaptureEventInteraction needs iOS 17.2 and the app supports 16.4.
+  private var captureInteraction: UIInteraction?
+  private var hardwareReplayEnabled = false
+  private var hardwareReplaySeconds: Double = 20
 
   required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
@@ -53,6 +60,50 @@ final class TripodCameraView: ExpoView {
     updateAttachment()
   }
 
+  /// JS enables the button only while the buffer runs on the live camera screen.
+  func setHardwareReplayEnabled(_ enabled: Bool) {
+    hardwareReplayEnabled = enabled
+    updateCaptureInteraction()
+  }
+
+  /// Replay length (seconds) a button press saves: the length selected in the UI.
+  func setHardwareReplaySeconds(_ seconds: Double) {
+    hardwareReplaySeconds = seconds
+  }
+
+  /// Hardware capture buttons (AVCaptureEventInteraction): while enabled, iOS sends the volume
+  /// buttons (and possibly accessories; see the README) to Tripod instead of changing the volume.
+  /// Disabled, the buttons work normally again.
+  private func updateCaptureInteraction() {
+    guard #available(iOS 17.2, *) else { return }
+    let shouldEnable = hardwareReplayEnabled && isAttached
+    if shouldEnable && captureInteraction == nil {
+      let interaction = AVCaptureEventInteraction(
+        primary: { [weak self] event in
+          self?.handleCaptureEvent(event, button: "primary")
+        },
+        secondary: { [weak self] event in
+          self?.handleCaptureEvent(event, button: "secondary")
+        })
+      addInteraction(interaction)
+      captureInteraction = interaction
+    }
+    (captureInteraction as? AVCaptureEventInteraction)?.isEnabled = shouldEnable
+  }
+
+  @available(iOS 17.2, *)
+  private func handleCaptureEvent(_ event: AVCaptureEvent, button: String) {
+    switch event.phase {
+    case .began:
+      // Act on press-down: the replay ends at the moment of the press, not the release.
+      HardwareReplayTrigger.shared.press(button: button, seconds: hardwareReplaySeconds)
+    case .ended, .cancelled:
+      break
+    @unknown default:
+      break
+    }
+  }
+
   private func updateAttachment() {
     let shouldAttach = isActive && window != nil
     guard shouldAttach != isAttached else { return }
@@ -61,6 +112,8 @@ final class TripodCameraView: ExpoView {
     // Keep the phone from auto-locking while the camera is on screen; auto-lock would
     // interrupt the session and end a recording.
     UIApplication.shared.isIdleTimerDisabled = shouldAttach
+
+    updateCaptureInteraction()
 
     if shouldAttach {
       camera.attach(clientID) { [weak self] payload in

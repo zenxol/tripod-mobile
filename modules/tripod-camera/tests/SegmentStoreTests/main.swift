@@ -920,6 +920,38 @@ test("sideways phones record landscape 16:9, upright phones portrait 9:16, sizes
   check(Double(wide.width) / Double(wide.height) == 16.0 / 9.0, "720p landscape not 16:9")
 }
 
+// MARK: - Hardware replay button (Task 8A)
+
+test("one press triggers one save; repeats within the cooldown are ignored") {
+  var debouncer = PressDebouncer(cooldown: 1.5)
+  check(debouncer.accept(at: 100.0), "first press refused")
+  check(!debouncer.accept(at: 100.02), "duplicate event from the same press accepted")
+  check(!debouncer.accept(at: 100.5), "key repeat accepted")
+  check(!debouncer.accept(at: 101.4), "rapid second press accepted")
+  check(debouncer.accept(at: 101.6), "a deliberate press after the cooldown was refused")
+}
+
+test("holding the button (repeated events) can't block the next real press") {
+  var debouncer = PressDebouncer(cooldown: 1.5)
+  _ = debouncer.accept(at: 10)
+  for i in 1...20 {
+    _ = debouncer.accept(at: 10 + Double(i) * 0.07) // ignored repeats must not extend the window
+  }
+  check(debouncer.accept(at: 11.6), "ignored repeats extended the cooldown")
+}
+
+test("separate presses well apart each save") {
+  var debouncer = PressDebouncer()
+  let accepted = [0.0, 3, 6, 9].filter { debouncer.accept(at: $0) }.count
+  check(accepted == 4, "accepted \(accepted) of 4 deliberate presses")
+}
+
+test("a clock that goes backwards (reboot, test reset) doesn't lock the button") {
+  var debouncer = PressDebouncer(cooldown: 1.5)
+  _ = debouncer.accept(at: 500)
+  check(debouncer.accept(at: 2), "press refused after the clock went backwards")
+}
+
 print("\(checks - failures)/\(checks) checks passed")
 if failures > 0 {
   exit(1)

@@ -18,11 +18,13 @@ import {
   type ReplayPhotosResult,
   TripodCameraView,
   addBufferStatusListener,
+  addHardwareReplayListener,
   addRecordingFinishedListener,
   discardInstantReplay,
   getCameraLenses,
   getCameraPermissionStatusAsync,
   isCameraModuleAvailable,
+  isHardwareButtonSupported,
   prepareInstantReplay,
   requestCameraPermissionAsync,
   saveReplay,
@@ -78,6 +80,50 @@ export default function App() {
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [lensInfo, setLensInfo] = useState<CameraLensInfo | null>(null);
   const [lensSwitching, setLensSwitching] = useState(false);
+  const [hardwareSupported, setHardwareSupported] = useState<boolean | null>(null);
+  /** Brief on-screen confirmation that a hardware button press was received. */
+  const [buttonFlash, setButtonFlash] = useState<string | null>(null);
+
+  useEffect(() => {
+    isHardwareButtonSupported()
+      .then(setHardwareSupported)
+      .catch(() => setHardwareSupported(false));
+  }, []);
+
+  useEffect(() => {
+    if (!buttonFlash) return;
+    const timer = setTimeout(() => setButtonFlash(null), 2000);
+    return () => clearTimeout(timer);
+  }, [buttonFlash]);
+
+  // Hardware button presses (Task 8A): native code already started the existing Save Replay;
+  // this only reports it, through the same counter and banners as the on-screen button.
+  useEffect(() => {
+    const subscription = addHardwareReplayListener((event) => {
+      switch (event.stage) {
+        case 'pressed':
+          setButtonFlash(`Button press detected (${event.button}) · saving last ${event.seconds} s`);
+          setSavingCount((count) => count + 1);
+          setBanner({ kind: 'info', text: `Exporting replay (last ${event.seconds} s)…` });
+          break;
+        case 'ignored':
+          setButtonFlash('Extra button press ignored (one save per press)');
+          break;
+        case 'savingToPhotos':
+          setBanner({ kind: 'info', text: 'Saving to Photos…' });
+          break;
+        case 'saved':
+          setSavingCount((count) => Math.max(count - 1, 0));
+          setBanner(describeReplaySaved(event));
+          break;
+        case 'failed':
+          setSavingCount((count) => Math.max(count - 1, 0));
+          setBanner({ kind: 'error', text: `Replay not saved: ${event.message}` });
+          break;
+      }
+    });
+    return () => subscription?.remove();
+  }, []);
 
   useEffect(() => {
     cameraOpenRef.current = mode === 'camera';
@@ -363,11 +409,21 @@ export default function App() {
       bufferRequest === 'none' &&
       bufferStatus != null &&
       (bufferStatus.state === 'buffering' || bufferStatus.segmentCount > 0);
+    // Hardware button saves only while the buffer runs on the live screen (not while watching a
+    // replay or browsing the library, where the volume buttons keep their normal job).
+    const hardwareReplayEnabled =
+      hardwareSupported === true &&
+      bufferStatus?.state === 'buffering' &&
+      bufferRequest === 'none' &&
+      !instantClip &&
+      !libraryOpen;
     return (
       <View style={styles.cameraContainer}>
         <TripodCameraView
           style={StyleSheet.absoluteFill}
           onCameraStateChange={(e) => onCameraEvent(e.nativeEvent)}
+          hardwareReplayEnabled={hardwareReplayEnabled}
+          hardwareReplaySeconds={replayDuration}
         />
         <View style={styles.cameraTopBar} pointerEvents="none">
           {isRecording ? (
@@ -392,6 +448,13 @@ export default function App() {
           {captureSettings?.videoShape && (
             <Text style={[styles.settingsText, styles.topBarSpacing]}>{describeOrientation(captureSettings)}</Text>
           )}
+          {buttonFlash ? (
+            <Text style={[styles.settingsText, styles.topBarSpacing, styles.buttonFlash]}>{buttonFlash}</Text>
+          ) : hardwareReplayEnabled ? (
+            <Text style={[styles.settingsText, styles.topBarSpacing]}>
+              Volume button / clicker saves the last {replayDuration} s
+            </Text>
+          ) : null}
           {showBufferPanel && bufferStatus && <BufferPanel status={bufferStatus} />}
         </View>
         <View style={styles.cameraBottomBar}>
@@ -938,6 +1001,10 @@ const styles = StyleSheet.create({
     minWidth: 220,
     alignItems: 'center',
     marginBottom: 10,
+  },
+  buttonFlash: {
+    backgroundColor: 'rgba(224,122,0,0.9)',
+    fontWeight: '700',
   },
   lensRow: {
     flexDirection: 'row',

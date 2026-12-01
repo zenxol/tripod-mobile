@@ -59,6 +59,13 @@ export type CameraStateChangeEvent = {
 export type TripodCameraViewProps = ViewProps & {
   /** Runs the capture session while true (default). Unmounting the view also stops it. */
   active?: boolean;
+  /**
+   * Hardware capture buttons (iOS 17.2+, AVCaptureEventInteraction) trigger Save Replay while
+   * true. While enabled the volume buttons don't change the volume. Default false.
+   */
+  hardwareReplayEnabled?: boolean;
+  /** Replay length a hardware press saves (seconds). */
+  hardwareReplaySeconds?: number;
   onCameraStateChange?: (event: { nativeEvent: CameraStateChangeEvent }) => void;
 };
 
@@ -284,10 +291,22 @@ export type PreparedLibraryReplay = {
   height: number;
 };
 
+/**
+ * A hardware capture-button press and what it did. `button` says which AVCaptureEventInteraction
+ * handler fired ("primary" / "secondary"); Apple doesn't document which physical button is which.
+ */
+export type HardwareReplayEvent =
+  | { stage: 'pressed'; id: number; button: string; seconds: number }
+  | { stage: 'ignored'; id: number; button: string; seconds: number; reason: 'repeat' }
+  | { stage: 'savingToPhotos'; id: number; button: string; seconds: number }
+  | ({ stage: 'saved'; id: number; button: string; seconds: number } & ReplayInfo)
+  | { stage: 'failed'; id: number; button: string; seconds: number; code: string; message: string };
+
 type TripodCameraEvents = {
   onRecordingFinished: (event: RecordingFinishedEvent) => void;
   onBufferStatus: (status: BufferStatus) => void;
   onReplayProgress: (event: ReplayProgressEvent) => void;
+  onHardwareReplay: (event: HardwareReplayEvent) => void;
 };
 
 declare class TripodCameraNativeModule extends NativeModule<TripodCameraEvents> {
@@ -304,6 +323,7 @@ declare class TripodCameraNativeModule extends NativeModule<TripodCameraEvents> 
   prepareInstantReplay(seconds: number): Promise<InstantReplayClip>;
   saveInstantReplay(fileName: string, requestId: string): Promise<InstantReplaySaveResult>;
   discardInstantReplay(fileName: string): Promise<void>;
+  isHardwareButtonSupported(): Promise<boolean>;
   getCameraLenses(): Promise<CameraLensInfo>;
   setCameraLens(lens: CameraLens): Promise<Partial<CaptureSettings>>;
   getLibraryPermission(): Promise<LibraryPermission>;
@@ -458,6 +478,18 @@ export async function saveReplayToPhotos(fileName: string): Promise<ReplayPhotos
 function requireModule(): TripodCameraNativeModule {
   if (!CameraModule) throw unavailable();
   return CameraModule;
+}
+
+// MARK: Hardware replay button
+
+/** AVCaptureEventInteraction exists on this iOS version (17.2+). */
+export async function isHardwareButtonSupported(): Promise<boolean> {
+  return CameraModule ? CameraModule.isHardwareButtonSupported() : false;
+}
+
+/** Every hardware button press (and the resulting save) while hardwareReplayEnabled is on. */
+export function addHardwareReplayListener(listener: (event: HardwareReplayEvent) => void): EventSubscription | null {
+  return CameraModule ? CameraModule.addListener('onHardwareReplay', listener) : null;
 }
 
 // MARK: Lenses
