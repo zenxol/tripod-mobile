@@ -24,6 +24,12 @@ public final class TripodCameraModule: Module {
       }
     }
 
+    /// Recent hardware button presses (newest first) with diagnostic hints: button, accepted,
+    /// durationMs, keyboardAccessoryConnected.
+    AsyncFunction("getHardwareButtonLog") { (promise: Promise) in
+      promise.resolve(HardwareReplayTrigger.shared.recentPresses())
+    }
+
     /// True when this iOS version has AVCaptureEventInteraction (iOS 17.2+).
     AsyncFunction("isHardwareButtonSupported") { () -> Bool in
       if #available(iOS 17.2, *) {

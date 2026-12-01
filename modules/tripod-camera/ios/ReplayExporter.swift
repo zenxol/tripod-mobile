@@ -86,6 +86,8 @@ final class ReplaySaver: @unchecked Sendable {
         progress("savingToPhotos")
         let photos = await addToPhotos(fileName: fileName)
         info.merge(Self.photosFields(photos)) { _, new in new }
+        // Confirmed in My Replays (the index write can fail, e.g. disk full).
+        info["inLibrary"] = ReplayLibrary.shared.index.entry(fileName) != nil
         completion(.success(info))
       }
     }
@@ -225,6 +227,7 @@ final class ReplaySaver: @unchecked Sendable {
     info["uri"] = Self.replaysDirectory.appendingPathComponent(replayName).absoluteString
     info["sourceFileName"] = source
     info["alreadySavedReplay"] = alreadySaved
+    info["inLibrary"] = ReplayLibrary.shared.index.entry(replayName) != nil
     return info
   }
 

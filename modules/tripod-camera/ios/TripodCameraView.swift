@@ -97,8 +97,11 @@ final class TripodCameraView: ExpoView {
     case .began:
       // Act on press-down: the replay ends at the moment of the press, not the release.
       HardwareReplayTrigger.shared.press(button: button, seconds: hardwareReplaySeconds)
-    case .ended, .cancelled:
-      break
+    case .ended:
+      // Logged only (press duration is a diagnostic hint about where the press came from).
+      HardwareReplayTrigger.shared.release(button: button, cancelled: false)
+    case .cancelled:
+      HardwareReplayTrigger.shared.release(button: button, cancelled: true)
     @unknown default:
       break
     }

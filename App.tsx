@@ -83,6 +83,24 @@ export default function App() {
   const [hardwareSupported, setHardwareSupported] = useState<boolean | null>(null);
   /** Brief on-screen confirmation that a hardware button press was received. */
   const [buttonFlash, setButtonFlash] = useState<string | null>(null);
+  /** Large "Replay Saved" confirmation, readable from the court. */
+  const [savedToast, setSavedToast] = useState<string | null>(null);
+  /** Diagnostics for the most recent hardware press (duration, accessory hint). */
+  const [lastPress, setLastPress] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!savedToast) return;
+    const timer = setTimeout(() => setSavedToast(null), 2500);
+    return () => clearTimeout(timer);
+  }, [savedToast]);
+
+  /** Banner for a finished save, plus the big confirmation only when Photos and My Replays both have it. */
+  const reportReplaySaved = (info: ReplayInfo) => {
+    setBanner(describeReplaySaved(info));
+    if (isReplayConfirmed(info)) {
+      setSavedToast(`Replay Saved · ${Math.round(info.durationSeconds)} s`);
+    }
+  };
 
   useEffect(() => {
     isHardwareButtonSupported()
@@ -114,12 +132,21 @@ export default function App() {
           break;
         case 'saved':
           setSavingCount((count) => Math.max(count - 1, 0));
-          setBanner(describeReplaySaved(event));
+          reportReplaySaved(event);
           break;
         case 'failed':
           setSavingCount((count) => Math.max(count - 1, 0));
           setBanner({ kind: 'error', text: `Replay not saved: ${event.message}` });
           break;
+        case 'released': {
+          // Diagnostics only: iOS doesn't say which device sent a press; these are hints.
+          const line =
+            `Last press #${event.id}: ${event.button}, held ${Math.round(event.durationMs)} ms` +
+            `${event.accepted ? '' : ' (ignored repeat)'} · keyboard-type accessory ${event.keyboardAccessoryConnected ? 'connected' : 'not connected'}`;
+          console.log(`[button] ${line}`);
+          setLastPress(line);
+          break;
+        }
       }
     });
     return () => subscription?.remove();
@@ -273,9 +300,9 @@ export default function App() {
       const info = await saveReplay(seconds, () => setBanner({ kind: 'info', text: 'Saving to Photos…' }));
       console.log(
         `[replay] ${info.fileName}: ${info.durationSeconds.toFixed(2)} s, export ${info.exportSeconds} s, ` +
-          `photos ${info.savedToPhotos ? 'ok' : info.photosErrorCode}`,
+          `photos ${info.savedToPhotos ? 'ok' : info.photosErrorCode}, library ${info.inLibrary ? 'ok' : 'missing'}`,
       );
-      setBanner(describeReplaySaved(info));
+      reportReplaySaved(info);
     } catch (e) {
       setBanner({ kind: 'error', text: `Replay not saved: ${errorMessage(e)}` });
     } finally {
@@ -455,6 +482,9 @@ export default function App() {
               Volume button / clicker saves the last {replayDuration} s
             </Text>
           ) : null}
+          {hardwareReplayEnabled && lastPress && (
+            <Text style={[styles.settingsText, styles.topBarSpacing, styles.pressLog]}>{lastPress}</Text>
+          )}
           {showBufferPanel && bufferStatus && <BufferPanel status={bufferStatus} />}
         </View>
         <View style={styles.cameraBottomBar}>
@@ -584,6 +614,11 @@ export default function App() {
         </View>
         {/* My Replays over the camera screen: the camera view stays mounted and keeps recording. */}
         {libraryOpen && <ReplayLibraryScreen cameraRunning onClose={() => setLibraryOpen(false)} />}
+        {savedToast && (
+          <View style={styles.savedToast} pointerEvents="none" accessibilityLiveRegion="polite">
+            <Text style={styles.savedToastText}>✓ {savedToast}</Text>
+          </View>
+        )}
         {/* Covers the live screen; the camera view above stays mounted and keeps capturing. */}
         {instantClip && (
           <InstantReplayViewer key={instantClip.fileName} clip={instantClip} onClose={onCloseInstantReplay} />
@@ -764,7 +799,18 @@ function describeReplaySaved(info: ReplayInfo): Banner {
     return { ...failure, text: `${failure.text}\n${details}${note}` };
   }
   const already = info.alreadyInPhotos ? ' (it was already there)' : '';
+  if (info.inLibrary === false) {
+    return {
+      kind: 'error',
+      text: `Saved to Photos${already}, but it couldn't be added to My Replays (storage may be full).\n${details}${note}`,
+    };
+  }
   return { kind: 'success', text: `Saved to Photos${already}\n${details}${note}` };
+}
+
+/** "Replay Saved" means both: Photos confirmed the video, and My Replays registered it. */
+function isReplayConfirmed(info: ReplayInfo): boolean {
+  return info.savedToPhotos && info.inLibrary !== false;
 }
 
 function describePhotosResult(result: ReplayPhotosResult): Banner {
@@ -1001,6 +1047,23 @@ const styles = StyleSheet.create({
     minWidth: 220,
     alignItems: 'center',
     marginBottom: 10,
+  },
+  savedToast: {
+    position: 'absolute',
+    top: '42%',
+    alignSelf: 'center',
+    backgroundColor: 'rgba(31,122,77,0.95)',
+    paddingVertical: 16,
+    paddingHorizontal: 28,
+    borderRadius: 16,
+  },
+  savedToastText: {
+    color: '#fff',
+    fontSize: 26,
+    fontWeight: '800',
+  },
+  pressLog: {
+    fontSize: 11,
   },
   buttonFlash: {
     backgroundColor: 'rgba(224,122,0,0.9)',

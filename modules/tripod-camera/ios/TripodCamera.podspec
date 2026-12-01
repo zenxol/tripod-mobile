@@ -17,7 +17,8 @@ Pod::Spec.new do |s|
   # Photos: add-only saving of finished replays (no entitlement needed).
   # CoreMotion: how the phone is held, for landscape/portrait recording (no permission needed).
   # AVKit: AVCaptureEventInteraction (hardware capture buttons, iOS 17.2+).
-  s.frameworks = 'AVFoundation', 'Photos', 'CoreMotion', 'AVKit'
+  # GameController: only to log whether a keyboard-type accessory (many clickers) is connected.
+  s.frameworks = 'AVFoundation', 'Photos', 'CoreMotion', 'AVKit', 'GameController'
 
   s.source_files = '**/*.{h,m,swift}'
   s.pod_target_xcconfig = {

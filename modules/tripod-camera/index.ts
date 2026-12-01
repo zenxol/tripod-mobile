@@ -221,6 +221,8 @@ export type ReplayInfo = {
   exportSeconds: number;
   /** Less footage than requested, capture pauses inside the window, or skipped segments. */
   note?: string;
+  /** Registered in My Replays. */
+  inLibrary?: boolean;
 } & PhotosSaveFields;
 
 /** Outcome of adding a saved replay to the Photos library. The app always keeps its own copy. */
@@ -295,12 +297,37 @@ export type PreparedLibraryReplay = {
  * A hardware capture-button press and what it did. `button` says which AVCaptureEventInteraction
  * handler fired ("primary" / "secondary"); Apple doesn't document which physical button is which.
  */
+type HardwarePressBase = {
+  id: number;
+  button: string;
+  seconds: number;
+  /**
+   * A keyboard-type accessory is connected (many Bluetooth clickers appear as one). A hint only:
+   * iOS doesn't say which device sent a press.
+   */
+  keyboardAccessoryConnected: boolean;
+};
+
+/** One hardware press as logged when the button came back up (diagnostics). */
+export type HardwarePressLogEntry = {
+  id: number;
+  button: string;
+  /** False when it was ignored as a repeat. */
+  accepted: boolean;
+  /** How long the button was held (from press to release). */
+  durationMs: number;
+  cancelled: boolean;
+  keyboardAccessoryConnected: boolean;
+  at: string;
+};
+
 export type HardwareReplayEvent =
-  | { stage: 'pressed'; id: number; button: string; seconds: number }
-  | { stage: 'ignored'; id: number; button: string; seconds: number; reason: 'repeat' }
-  | { stage: 'savingToPhotos'; id: number; button: string; seconds: number }
-  | ({ stage: 'saved'; id: number; button: string; seconds: number } & ReplayInfo)
-  | { stage: 'failed'; id: number; button: string; seconds: number; code: string; message: string };
+  | ({ stage: 'pressed' } & HardwarePressBase)
+  | ({ stage: 'ignored'; reason: 'repeat' } & HardwarePressBase)
+  | ({ stage: 'savingToPhotos' } & HardwarePressBase)
+  | ({ stage: 'saved' } & HardwarePressBase & ReplayInfo)
+  | ({ stage: 'failed'; code: string; message: string } & HardwarePressBase)
+  | ({ stage: 'released' } & HardwarePressLogEntry);
 
 type TripodCameraEvents = {
   onRecordingFinished: (event: RecordingFinishedEvent) => void;
@@ -324,6 +351,7 @@ declare class TripodCameraNativeModule extends NativeModule<TripodCameraEvents> 
   saveInstantReplay(fileName: string, requestId: string): Promise<InstantReplaySaveResult>;
   discardInstantReplay(fileName: string): Promise<void>;
   isHardwareButtonSupported(): Promise<boolean>;
+  getHardwareButtonLog(): Promise<HardwarePressLogEntry[]>;
   getCameraLenses(): Promise<CameraLensInfo>;
   setCameraLens(lens: CameraLens): Promise<Partial<CaptureSettings>>;
   getLibraryPermission(): Promise<LibraryPermission>;
@@ -485,6 +513,11 @@ function requireModule(): TripodCameraNativeModule {
 /** AVCaptureEventInteraction exists on this iOS version (17.2+). */
 export async function isHardwareButtonSupported(): Promise<boolean> {
   return CameraModule ? CameraModule.isHardwareButtonSupported() : false;
+}
+
+/** Recent hardware presses, newest first, with press duration and accessory hint. */
+export async function getHardwareButtonLog(): Promise<HardwarePressLogEntry[]> {
+  return CameraModule ? CameraModule.getHardwareButtonLog() : [];
 }
 
 /** Every hardware button press (and the resulting save) while hardwareReplayEnabled is on. */
